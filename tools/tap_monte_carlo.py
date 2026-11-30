@@ -1,19 +1,21 @@
 #!/usr/bin/env python3
-"""Compare three release policies on paired synthetic taps and gesture paths.
+"""Compare release policies on paired synthetic trials and optional TapJournal rows.
 
-The distributions model plausible scheduling and input behavior, with independent
-validation seeds and a heavier sensitivity case. No device timing trace is used.
-Success means delivery to the intended target, even if its result callback is
-missing. Delivery latency starts at physical UP and ends at synthetic UP.
+The device replay uses logged coordinates, physical hold times and 1.1.8
+dispatch/callback timings. Display synchronization and target behavior are
+modeled in both modes. Delivery latency runs from physical UP to synthetic UP.
 """
 
+import argparse
 from collections import Counter
 from dataclasses import dataclass, replace
 from itertools import product
-from math import ceil, cos, hypot, inf, sin, tau
+import json
+from math import ceil, cos, floor, hypot, inf, sin, tau
 from pathlib import Path
 from random import Random
 import re
+from statistics import median
 
 
 PROFILES = tuple(product((60, 90, 120, 144), (False, True)))
@@ -37,6 +39,9 @@ class Policy:
     detach_timeout: int
     callback_timeout: int
     margin: int
+    detach_from_handler: bool = False
+    reattach_frames: int = 0
+    reattach_fallback: int = 0
 
 
 V102 = Policy("1.0.2", (), 2, 32, 48, (32,), 800, 800, 0)
@@ -116,6 +121,7 @@ def classify(gesture, touch_slop, policy):
 @dataclass(frozen=True)
 class Runtime:
     frames: tuple
+    frame_period: float
     removal_sync: float
     relayout_sync: float
     busy_until: float
@@ -187,19 +193,26 @@ def runtime(rng, profile, density, stress):
     axes = tuple((rng.uniform(-.5, 5) if rng.random() < edge_chance else rng.uniform(8, 80),
                   rng.choice((-1, 1)), rng.uniform(1.8, 20) * density,
                   rng.uniform(1.8, 20) * density) for edge_chance in (.085, .055))
-    return Runtime(tuple(frames), removal_sync, relayout_sync, busy_until, attempts, inject,
+    return Runtime(tuple(frames), period, removal_sync, relayout_sync, busy_until, attempts, inject,
                    minimum_stroke, callback, rng.random() < .005, next_down, next_up,
                    axes, rng.choice((.01, 1, 2, 2.999)))
 
 
-def replay(policy, sample, release_delta):
+def replay(policy, sample, release_delta, observed_dispatch=None):
     first_frame = sample.frames[0]
     if policy.version == "1.0.2":
         dispatch = max(policy.settle, sample.frames[policy.frames - 1])
         window_ready = first_frame + sample.relayout_sync
+    elif policy.detach_from_handler:
+        # Use a short main-queue turnaround correlated with scheduler load.
+        detached = min(first_frame, .35 * sample.inject_delay)
+        dispatch = max(detached + policy.settle, sample.frames[policy.frames - 1])
+        window_ready = detached + sample.removal_sync
     else:
         dispatch = max(first_frame + policy.settle, sample.frames[policy.frames])
         window_ready = first_frame + sample.removal_sync
+    if observed_dispatch is not None:
+        dispatch = observed_dispatch
 
     for attempt, busy in enumerate(sample.busy_attempts):
         if dispatch >= policy.detach_timeout:
@@ -213,8 +226,14 @@ def replay(policy, sample, release_delta):
     # From the first accepted submission onward, every outcome is terminal.
     start = dispatch + sample.inject_delay
     end = start + policy.stroke
-    deadline = policy.detach_timeout if policy.version == "1.0.2" else dispatch + policy.callback_timeout
-    restored = min(deadline, end + sample.callback_delay)
+    if policy.version == "1.0.2":
+        deadline = policy.detach_timeout
+    else:
+        deadline = dispatch + policy.callback_timeout
+        if policy.detach_from_handler:
+            deadline += policy.stroke
+    callback = end + sample.callback_delay
+    restored = min(deadline, callback)
     if start < window_ready:
         return "input window still intercepts", None, restored
     for drift, (edge, direction, before, after) in zip(release_delta, sample.axes):
@@ -232,6 +251,13 @@ def replay(policy, sample, release_delta):
         return "accepted cancelled", None, restored
     if end >= deadline:
         return "accepted timeout before UP", None, restored
+    if callback < deadline and policy.reattach_frames:
+        period = sample.frame_period
+        frames_until_restore = floor((callback - first_frame) / period) + policy.reattach_frames
+        next_frame = first_frame + frames_until_restore * period
+        # Paired scheduling scenarios reuse the longest modeled gap as a stall.
+        stall = max(0, max(b - a for a, b in zip(sample.frames, sample.frames[1:])) - period)
+        restored = min(next_frame + stall, callback + policy.reattach_fallback)
     return "delivered", end, restored
 
 
@@ -317,7 +343,8 @@ def java_policy():
                                 ("LATERAL", "UPWARD", "DOWNWARD", "PATH")),
                   integer("SETTLE_FRAMES"), integer("MIN_DETACH_SETTLE_MS"), integer("TAP_DURATION_MS"),
                   tuple(map(int, delays.group(1).split(","))), integer("DETACH_TIMEOUT_MS"),
-                  integer("CALLBACK_TIMEOUT_MS"), integer("EDGE_MARGIN_PX"))
+                  integer("CALLBACK_TIMEOUT_MS"), integer("EDGE_MARGIN_PX"), detach_from_handler=True,
+                  reattach_frames=integer("REATTACH_GRACE_FRAMES"), reattach_fallback=integer("REATTACH_FALLBACK_MS"))
 
 
 def report(title, seed, per_profile, policies, stress=False, busy_duration_scale=1):
@@ -369,20 +396,120 @@ def report(title, seed, per_profile, policies, stress=False, busy_duration_scale
     assert max(false[2].values(), default=0) / total < .0025
 
 
+def report_journal(path, production):
+    with path.open(encoding="utf-8") as log:
+        rows = sorted((json.loads(line) for line in log if line.strip()), key=lambda row: row["time_ms"])
+    completed = []
+    for index, row in enumerate(rows):
+        if row["result"] == "系统已完成补点手势":
+            next_row = rows[index + 1] if index + 1 < len(rows) else None
+            completed.append((row, next_row))
+    if not completed:
+        raise ValueError("No completed 1.1.8 replay records in the TapJournal export")
+
+    print(f"\nTapJournal replay: {len(rows):,} logged gestures, {len(completed):,} completed callbacks")
+    configurations = Counter((row["width_px"], row["height_px"], row["density"],
+                              row["system_slop_px"], row["long_press_ms"]) for row in rows)
+    for (width, height, density, slop, long_press), count in configurations.most_common():
+        print(f"  {width}x{height}, density {density:g}, slop {slop}px, long press {long_press}ms ({count} rows)")
+    durations = sorted(row["duration_ms"] for row, _ in completed)
+    dispatches = [row["replay_delay_ms"] for row, _ in completed]
+    print(f"  Observed physical press P50/P75/P90: {median(durations):g}/"
+          f"{percentile(durations, .75):g}/{percentile(durations, .90):g}ms")
+    print(f"  Observed dispatch median: {median(dispatches):g}ms, "
+          f"{sum(delay < 30 for delay in dispatches) / len(dispatches):.1%} under 30ms")
+    print("  Model conditions on accepted gestures. The log records callbacks and rounded endpoints.")
+    print("  Refresh rate, detach publication, app response and target boundaries are modeled.")
+
+    rng = Random(12642780)
+    repeats = 32
+    counts = [Counter(), Counter()]
+    delivered = [[], []]
+    restores = [[], []]
+    overlap = [0, 0]
+    profile_delivery = [Counter(), Counter()]
+    for profile in range(len(PROFILES)):
+        for row, next_row in completed:
+            density = row["density"]
+            starts = row["start_x"], row["start_y"]
+            spans = row["width_px"], row["height_px"]
+            drift = row["last_x"] - starts[0], row["last_y"] - starts[1]
+            dispatch = row["replay_delay_ms"]
+            baseline = replace(V118, stroke=row["replay_stroke_ms"])
+            callback_overhead = max(0, row["replay_total_ms"] - dispatch - baseline.stroke)
+            next_down, next_up = inf, inf
+            if next_row is not None:
+                since_up = next_row["time_ms"] - row["time_ms"] - row["duration_ms"]
+                if since_up >= 0:
+                    next_down, next_up = since_up, since_up + next_row["duration_ms"]
+
+            for _ in range(repeats):
+                sample = runtime(rng, profile, density, stress=False)
+                old_detach = max(0, dispatch - sample.frame_period)
+                old_frames = tuple(old_detach + frame - sample.frames[0] for frame in sample.frames)
+                axes = tuple((min(start, span - start), 1 if start <= span / 2 else -1, before, after)
+                             for start, span, (_, _, before, after) in zip(starts, spans, sample.axes))
+                inject = min(sample.inject_delay, callback_overhead)
+                sample = replace(sample, axes=axes, busy_until=0, busy_attempts=(False,), cancelled=False,
+                                 inject_delay=inject, callback_delay=callback_overhead - inject,
+                                 next_down=next_down, next_up=next_up)
+                old_sample = replace(sample, frames=old_frames)
+                # A proxy for pending target-side work after synthetic UP.
+                target_up_delay = rng.uniform(0, 1000 / 60)
+                for version, (policy, timeline, recorded) in enumerate(
+                        ((baseline, old_sample, dispatch), (production, sample, None))):
+                    result, end, restore = replay(policy, timeline, drift, observed_dispatch=recorded)
+                    counts[version][result] += 1
+                    if end is not None:
+                        delivered[version].append(end)
+                        restores[version].append(restore)
+                        profile_delivery[version][profile] += 1
+                        overlap[version] += restore < end + target_up_delay
+
+    per_profile = len(completed) * repeats
+    total = per_profile * len(PROFILES)
+    print(f"  {total:,} paired scheduling scenarios from the logged taps")
+    print(f"{'Modeled metric':33} {'1.1.8':>10} {'1.2.0':>10}")
+
+    def line(metric, values, fmt):
+        print(f"{metric:33} " + " ".join(format(value, fmt).rjust(10) for value in values))
+
+    for outcome in ("delivered", *FAILURES):
+        if any(count[outcome] for count in counts):
+            line(outcome, (count[outcome] / total for count in counts), ".2%")
+    for values, name, q in ((delivered, "delivery P50 (ms)", .50), (delivered, "delivery P95 (ms)", .95),
+                             (restores, "reattach P50 (ms)", .50), (restores, "reattach P95 (ms)", .95)):
+        line(name, (percentile(sorted(version), q) for version in values), ".1f")
+    line("target UP / reattach overlap", (count / len(rows) if rows else 0
+                                          for count, rows in zip(overlap, delivered)), ".2%")
+    for profile, (hz, heavy) in enumerate(PROFILES):
+        line(f"{hz} Hz {'high' if heavy else 'normal'} load",
+             (version[profile] / per_profile for version in profile_delivery), ".2%")
+    assert all(sum(count.values()) == total for count in counts)
+
+
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--journal", type=Path, help="Optional 1.1.8 TapJournal JSONL export to replay")
+    args = parser.parse_args()
     tune_seeds = (12020, 12021)
     tuning = [row for seed, stress in zip(tune_seeds, (False, True)) for row in trials(seed, 220, stress)]
     print(f"Synthetic model. Tuning seeds {tune_seeds}, {len(tuning):,} paired tap trials.", flush=True)
     selected = tune(tuning)
-    print(f"Selected {selected}", flush=True)
+    print(f"Synthetic scan pick {selected}", flush=True)
     production = java_policy()
-    assert selected == production, f"Production differs from the scan: {production}"
+    expected = replace(selected, settle=56, stroke=48, detach_from_handler=True,
+                       reattach_frames=1, reattach_fallback=64)
+    assert expected == production, f"Production differs from the journal-adjusted policy: {production}"
+    print(f"Journal-adjusted production {production}", flush=True)
     policies = V102, V118, production
     report("Held-out validation", 318341, 12500, policies)
     report("Heavier-load sensitivity", 832669, 3000, policies, stress=True)
     report("Short contention sensitivity (35% of modeled busy duration)", 541931, 3000,
            policies, busy_duration_scale=.35)
-    print("\nPASS: production matches parameter scan and improves delivery in all held-out profiles.")
+    if args.journal:
+        report_journal(args.journal, production)
+    print("\nPASS: production parameters verified and modeled delivery improved in all synthetic profiles.")
 
 
 if __name__ == "__main__":

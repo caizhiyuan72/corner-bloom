@@ -508,6 +508,35 @@ public final class OverlayService extends Service {
     private void finishReplay(int request,String result){
         if(request!=replayGeneration||!replaying)return;
         finishSample(result);
+        clearReplayCallbacks();
+        if(!running||!prefs.get("overlay_enabled",false)||!recoveryHost.unlocked()||positionEditing||!recoveryHost.permitted()
+                ||(accessibilityOverlay()&&windowWm!=TapAccessibilityService.overlayWindowManager())){
+            cancelTapReplay();checkWindows();return;
+        }
+        if(handle.isAttachedToWindow()){cancelTapReplay();handleAdded=true;syncKeyboardState();return;}
+        // Give the target app one frame to consume the injected ACTION_UP before remounting handle.
+        if("系统已完成补点手势".equals(result)&&TapReplayPolicy.REATTACH_GRACE_FRAMES>0){
+            replayTimeout=()->completeReplayReattach(request);
+            main.postDelayed(replayTimeout,TapReplayPolicy.REATTACH_FALLBACK_MS);
+            awaitReattachFrames(request,TapReplayPolicy.REATTACH_GRACE_FRAMES);
+            return;
+        }
+        completeReplayReattach(request);
+    }
+    private void awaitReattachFrames(int request,int remainingFrames){
+        if(request!=replayGeneration||!replaying)return;
+        if(remainingFrames>0){
+            replayFrame=frameTimeNanos->{
+                replayFrame=null;
+                awaitReattachFrames(request,remainingFrames-1);
+            };
+            Choreographer.getInstance().postFrameCallback(replayFrame);
+            return;
+        }
+        completeReplayReattach(request);
+    }
+    private void completeReplayReattach(int request){
+        if(request!=replayGeneration||!replaying)return;
         cancelTapReplay();
         if(!running||!prefs.get("overlay_enabled",false)||!recoveryHost.unlocked()||positionEditing||!recoveryHost.permitted()
                 ||(accessibilityOverlay()&&windowWm!=TapAccessibilityService.overlayWindowManager())){

@@ -459,7 +459,7 @@ public final class OverlayServiceProtocolTest {
   WindowManager.LayoutParams placed=(WindowManager.LayoutParams)field(editing,"handleParams");
   check(placed.x==994&&placed.y==2187,"saved editor position uses the same real screen coordinates");
   editing.onDestroy();
-  // Regressions for 1.2.0 detached-handle replay (post detach -> 2 frames + 48ms floor, DOWN anchor + edge clamp, 40ms stroke, bounded rejection retry).
+  // Regressions for 1.2.0 detached-handle replay (post detach -> 2 frames + 56ms floor, DOWN anchor + edge clamp, 48ms stroke, 1-frame reattach grace, bounded rejection retry).
   Prefs.data.clear();Prefs.data.put("tap_through",true);View.frameDelay=80;
   OverlayService keyboard=start();View kh=(View)field(keyboard,"handle");TapAccessibilityService.probe=kh;
   Handler.advance(80);int attempts=TapAccessibilityService.attempts,clicks=TapAccessibilityService.clicks;
@@ -468,19 +468,21 @@ public final class OverlayServiceProtocolTest {
   kh.listener.onTouch(kh,new MotionEvent(MotionEvent.ACTION_UP,1400,1072,2329));
   Handler.advance(40);
   check(TapAccessibilityService.attempts==attempts,"never inject before delayed frame boundaries after detach");
-  Handler.advance(200);
+  Handler.advance(170);
   check(TapAccessibilityService.attempts==attempts+1&&TapAccessibilityService.clicks==clicks+1&&TapAccessibilityService.swallowed==0,"400ms press with thumb roll yields one delivered replay with detached handle");
+  check(!kh.attached,"handle waits one grace frame after onCompleted before remounting");
+  Handler.advance(100);
   check(TapAccessibilityService.lastX==1077&&TapAccessibilityService.lastY==2320,"1.2.0 anchors at DOWN and clamps extreme edge pixels");
-  check(TapAccessibilityService.lastStrokeMs==TapReplayPolicy.TAP_DURATION_MS,"1.2.0 uses policy tap duration (40ms)");
+  check(TapAccessibilityService.lastStrokeMs==TapReplayPolicy.TAP_DURATION_MS,"1.2.0 uses calibrated tap duration (48ms)");
   check(TapAccessibilityService.submittedAt-started>=160,"wait across both delayed frame boundaries");
-  check(kh.attached,"handle reattaches after replay completion");
-  // On 120Hz (8ms/frame), two frames is only 16ms: enforce MIN_DETACH_SETTLE_MS (48ms) floor.
+  check(kh.attached,"handle reattaches after grace frame");
+  // On 120Hz (8ms/frame), two frames is only 16ms: enforce MIN_DETACH_SETTLE_MS (56ms) floor.
   View.frameDelay=8;attempts=TapAccessibilityService.attempts;clicks=TapAccessibilityService.clicks;started=Handler.now;
   touch(keyboard,MotionEvent.ACTION_DOWN,1600);touch(keyboard,MotionEvent.ACTION_UP,1640);
-  Handler.advance(30);
-  check(TapAccessibilityService.attempts==attempts,"120Hz enforces 48ms detach settle floor before dispatch");
-  Handler.advance(100);
-  check(TapAccessibilityService.attempts==attempts+1&&TapAccessibilityService.clicks==clicks+1&&TapAccessibilityService.submittedAt-started>=TapReplayPolicy.MIN_DETACH_SETTLE_MS,"120Hz dispatches right after 48ms settle floor");
+  Handler.advance(40);
+  check(TapAccessibilityService.attempts==attempts,"120Hz enforces 56ms detach settle floor before dispatch");
+  Handler.advance(120);
+  check(TapAccessibilityService.attempts==attempts+1&&TapAccessibilityService.clicks==clicks+1&&TapAccessibilityService.submittedAt-started>=TapReplayPolicy.MIN_DETACH_SETTLE_MS&&kh.attached,"120Hz dispatches after 56ms settle floor and reattaches after grace frame");
   View.frameDelay=16;
   attempts=TapAccessibilityService.attempts;clicks=TapAccessibilityService.clicks;TapAccessibilityService.rejects=2;
   touch(keyboard,MotionEvent.ACTION_DOWN,2000);touch(keyboard,MotionEvent.ACTION_UP,2050);Handler.advance(300);
@@ -503,7 +505,7 @@ public final class OverlayServiceProtocolTest {
   check(TapAccessibilityService.attempts==attempts,"screen-off invalidates queued frame callbacks");
   keyboard.onDestroy();Handler.advance(1000);TapAccessibilityService.probe=null;
   check(Handler.pending()==0,"keyboard replay leaves no callbacks after destroy");
-  System.out.println("Keyboard replay 1.2.0: immediate detach, 120Hz 48ms settle floor, 40ms stroke, DOWN anchor + edge clamp, bounded rejection retries, no duplicate replay, timeout and screen-off passed (host fixtures).");
+  System.out.println("Keyboard replay 1.2.0: immediate detach, 120Hz 56ms settle floor, 48ms stroke, 1-frame reattach grace, DOWN anchor + edge clamp, bounded rejection retries, no duplicate replay, timeout and screen-off passed (host fixtures).");
   TapAccessibilityService.connected=false;Prefs.data.put("accessibility_overlay",true);Settings.allowed=false;
   OverlayService waiting=start();check(waiting.windows.adds==0&&!waiting.stopped&&OverlayService.statusHint.contains("暂停"),"startup waits for accessibility without adding a normal window");
   waiting.onDestroy();TapAccessibilityService.connected=true;Settings.allowed=true;Prefs.data.clear();

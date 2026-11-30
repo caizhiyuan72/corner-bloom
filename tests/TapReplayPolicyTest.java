@@ -8,9 +8,9 @@ public final class TapReplayPolicyTest {
     public static void main(String[] args) {
         check(TapReplayPolicy.SETTLE_FRAMES == 2, "cross two frames after detaching the handle");
         long minimum = TapReplayPolicy.MIN_DETACH_SETTLE_MS;
-        check(minimum == 48 && TapReplayPolicy.settleRemainingMs(0) == minimum, "full delay at detach");
-        check(TapReplayPolicy.settleRemainingMs(14) == 34, "144 Hz still needs a minimum delay");
-        check(TapReplayPolicy.settleRemainingMs(17) == 31, "120 Hz still needs a minimum delay");
+        check(minimum == 56 && TapReplayPolicy.settleRemainingMs(0) == minimum, "full delay at detach");
+        check(TapReplayPolicy.settleRemainingMs(14) == 42, "144 Hz still needs a minimum delay");
+        check(TapReplayPolicy.settleRemainingMs(17) == 39, "120 Hz still needs a minimum delay");
         check(TapReplayPolicy.settleRemainingMs(minimum) == 0, "no delay at the settle boundary");
         check(TapReplayPolicy.settleRemainingMs(Long.MAX_VALUE) == 0, "already settled");
         check(TapReplayPolicy.settleRemainingMs(Long.MIN_VALUE) == minimum, "negative elapsed time cannot overflow");
@@ -28,9 +28,11 @@ public final class TapReplayPolicyTest {
         check(TapReplayPolicy.retryDelayMs(Integer.MAX_VALUE) == -1, "invalid large attempt");
         check(TapReplayPolicy.DETACH_TIMEOUT_MS == 300 && lastDispatch < TapReplayPolicy.DETACH_TIMEOUT_MS,
                 "detach watchdog covers ordinary retries");
-        check(TapReplayPolicy.CALLBACK_TIMEOUT_MS == 140 && TapReplayPolicy.TAP_DURATION_MS == 40
+        check(TapReplayPolicy.CALLBACK_TIMEOUT_MS == 140 && TapReplayPolicy.TAP_DURATION_MS == 48
                 && TapReplayPolicy.TAP_DURATION_MS < TapReplayPolicy.CALLBACK_TIMEOUT_MS,
                 "callback watchdog covers the accepted stroke");
+        check(TapReplayPolicy.REATTACH_GRACE_FRAMES == 1, "wait one frame before restoring the handle");
+        check(TapReplayPolicy.REATTACH_FALLBACK_MS == 64, "restore within 64ms if the frame never arrives");
 
         check(TapReplayPolicy.EDGE_MARGIN_PX == 3, "edge margin is in physical pixels");
         check(TapReplayPolicy.clampCoordinate(-1, 1080) == 3, "clamp near or past the origin");
