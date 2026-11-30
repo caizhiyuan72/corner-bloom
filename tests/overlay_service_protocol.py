@@ -136,19 +136,40 @@ package android.os;import java.util.*;public class Handler {
 """,
 "android/provider/Settings.java": "package android.provider;import android.content.*;public class Settings {public static boolean allowed=true;public static boolean canDrawOverlays(Context c){return allowed;}}",
 "android/graphics/RectF.java": "package android.graphics;public class RectF {public float left,top,right,bottom;public RectF(float l,float t,float r,float b){left=l;top=t;right=r;bottom=b;}public float width(){return right-left;}public float height(){return bottom-top;}}",
-"android/graphics/Rect.java": "package android.graphics;public class Rect {public int bottom=2400;public Rect(){}public Rect(int a,int b,int c,int d){}}",
+"android/graphics/Rect.java": "package android.graphics;public class Rect {public int left,top,right,bottom=2400;public Rect(){}public Rect(int l,int t,int r,int b){left=l;top=t;right=r;bottom=b;}}",
 "android/graphics/PixelFormat.java": "package android.graphics;public class PixelFormat {public static final int TRANSLUCENT=1;}",
 "android/graphics/Bitmap.java": "package android.graphics;public class Bitmap {}",
 "android/graphics/drawable/Drawable.java": "package android.graphics.drawable;public class Drawable {}",
+"android/view/Choreographer.java": """
+package android.view;import android.os.*;import java.util.*;public class Choreographer {
+ public interface FrameCallback {void doFrame(long frameTimeNanos);}
+ private static final Choreographer INSTANCE=new Choreographer();
+ private final Handler handler=new Handler(Looper.getMainLooper());
+ private final Map<FrameCallback,Runnable> pending=new HashMap<>();
+ public static Choreographer getInstance(){return INSTANCE;}
+ public void postFrameCallback(FrameCallback cb){
+  if(View.omitFrames)return;
+  Runnable r=()->{pending.remove(cb);cb.doFrame(Handler.now*1_000_000L);};
+  pending.put(cb,r);handler.postDelayed(r,View.frameDelay);
+ }
+ public void removeFrameCallback(FrameCallback cb){
+  Runnable r=pending.remove(cb);if(r!=null)handler.removeCallbacks(r);
+ }
+}
+""",
 "android/view/View.java": """
 package android.view;import android.content.*;import java.util.*;public class View {
- public static final int VISIBLE=0,GONE=8;public static int frameDelay=16;public static boolean omitFrames;public int inputFlags;public boolean attached;private int visibility;private float alpha=1;public OnTouchListener listener;
+ public static final int VISIBLE=0,GONE=8;public static int frameDelay=16;public static boolean omitFrames;public int inputFlags;public boolean attached;private int visibility;private float alpha=1;public OnTouchListener listener;public OnApplyWindowInsetsListener insetsListener;public List<android.graphics.Rect> exclusionRects=Collections.emptyList();
  public View(Context c){}public interface OnTouchListener {boolean onTouch(View v,MotionEvent e);}
- public void setOnTouchListener(OnTouchListener l){listener=l;}public boolean isAttachedToWindow(){return attached;}
+ public interface OnApplyWindowInsetsListener {WindowInsets onApplyWindowInsets(View v,WindowInsets insets);}
+ public void setOnTouchListener(OnTouchListener l){listener=l;}
+ public void setOnApplyWindowInsetsListener(OnApplyWindowInsetsListener l){insetsListener=l;}
+ public void requestApplyInsets(){if(insetsListener!=null)insetsListener.onApplyWindowInsets(this,new WindowInsets());}
+ public boolean isAttachedToWindow(){return attached;}
  public int getVisibility(){return visibility;}public void setVisibility(int v){visibility=v;}
  public float getAlpha(){return alpha;}public void setAlpha(float a){alpha=a;}
  public void postOnAnimation(Runnable r){if(!omitFrames)new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(r,frameDelay);}
- public void invalidate(){}public void setSystemGestureExclusionRects(List<android.graphics.Rect> r){}
+ public void invalidate(){}public void setSystemGestureExclusionRects(List<android.graphics.Rect> r){exclusionRects=new ArrayList<>(r);}
 }
 """,
 "android/view/MotionEvent.java": """
@@ -163,7 +184,15 @@ package android.view;public class MotionEvent {
 "android/view/ViewConfiguration.java": "package android.view;import android.content.*;public class ViewConfiguration {public static ViewConfiguration get(Context c){return new ViewConfiguration();}public int getScaledTouchSlop(){return 8;}public static int getLongPressTimeout(){return 500;}}",
 "android/view/Gravity.java": "package android.view;public class Gravity {public static final int TOP=1,LEFT=2;}",
 "android/view/Display.java": "package android.view;public class Display {public void getRealMetrics(android.util.DisplayMetrics d){}}",
-"android/view/WindowInsets.java": "package android.view;public class WindowInsets {public static class Type {public static int ime(){return 1;}}public boolean isVisible(int t){return false;}public Insets getInsets(int t){return new Insets();}public static class Insets {public int bottom;}}",
+"android/view/WindowInsets.java": """
+package android.view;public class WindowInsets {
+ public static int imeBottom;
+ public static class Type {public static int ime(){return 1;}}
+ public boolean isVisible(int t){return imeBottom>0;}
+ public Insets getInsets(int t){Insets i=new Insets();i.bottom=imeBottom;return i;}
+ public static class Insets {public int bottom;}
+}
+""",
 "android/view/WindowMetrics.java": "package android.view;public class WindowMetrics {public WindowInsets getWindowInsets(){return new WindowInsets();}public android.graphics.Rect getBounds(){return new android.graphics.Rect();}}",
 "android/view/WindowManager.java": """
 package android.view;import java.util.*;public class WindowManager {
@@ -174,7 +203,7 @@ package android.view;import java.util.*;public class WindowManager {
  public void removeViewImmediate(View v){removes++;attached.remove(v);v.attached=false;}
  public void updateViewLayout(View v,LayoutParams p){updates++;if(failUpdates-->0||!v.attached)throw new IllegalArgumentException("lost root");final int flags=p.flags;new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(()->v.inputFlags=flags,View.frameDelay);}
  public static class LayoutParams {
-  public static final int TYPE_APPLICATION_OVERLAY=2038,TYPE_ACCESSIBILITY_OVERLAY=2032,FLAG_NOT_FOCUSABLE=1,FLAG_NOT_TOUCHABLE=2,FLAG_ALT_FOCUSABLE_IM=4,FLAG_NOT_TOUCH_MODAL=8,FLAG_LAYOUT_IN_SCREEN=16,SOFT_INPUT_ADJUST_NOTHING=32,LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES=1;
+  public static final int TYPE_APPLICATION_OVERLAY=2038,TYPE_ACCESSIBILITY_OVERLAY=2032,FLAG_NOT_FOCUSABLE=1,FLAG_NOT_TOUCHABLE=16,FLAG_ALT_FOCUSABLE_IM=131072,FLAG_NOT_TOUCH_MODAL=8,FLAG_LAYOUT_IN_SCREEN=256,SOFT_INPUT_ADJUST_NOTHING=48,LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES=1;
   public int type,flags,x,y,width,height,gravity,windowAnimations,softInputMode,layoutInDisplayCutoutMode;public float alpha=1;public Object token;
   public LayoutParams(int w,int h,int t,int f,int p){width=w;height=h;type=t;flags=f;}
   public void setTitle(String s){}public void setFitInsetsTypes(int t){}
@@ -194,6 +223,23 @@ package dev.corner.bloom;import android.content.*;import java.util.*;final class
  void selected(List<String> ids){data.put("apps",new ArrayList<>(ids));}
 }
 """,
+"dev/corner/bloom/TapJournal.java": """
+package dev.corner.bloom;import android.content.*;import java.util.*;final class TapJournal {
+ private static final TapJournal INSTANCE=new TapJournal();
+ static final List<String> results=new ArrayList<>();
+ static TapJournal get(Context c){return INSTANCE;}
+ static final class Sample {
+  Sample(float x,float y,long t,int w,int h,float d,int s,int lp){}
+  void travel(float x,float y){}
+  void point(float x,float y,long t){}
+  void deleteState(String s){}
+  void replayDispatching(long delay,long stroke){}
+  void entryDownDuringReplay(){}
+  void replayFinished(long total){}
+ }
+ void save(Sample s,String result){results.add(result);}
+}
+""",
 "dev/corner/bloom/RoundedIcons.java": "package dev.corner.bloom;import android.graphics.*;import android.graphics.drawable.*;final class RoundedIcons {static Bitmap create(Drawable d,int s){return new Bitmap();}}",
 "dev/corner/bloom/BloomView.java": """
 package dev.corner.bloom;import android.content.*;import android.view.*;import android.graphics.*;import java.util.*;
@@ -208,15 +254,20 @@ final class BloomView extends View {
 """,
 "dev/corner/bloom/CornerHandleView.java": "package dev.corner.bloom;import android.content.*;import android.view.*;final class CornerHandleView extends View {CornerHandleView(Context c,Prefs p){super(c);}}",
 "dev/corner/bloom/TapAccessibilityService.java": """
-package dev.corner.bloom;import android.os.*;import android.view.*;final class TapAccessibilityService {
- static boolean connected=true,cancelNext,omitCallback;static int attempts,clicks,rejects,swallowed;static float lastX,lastY;static long submittedAt;static View probe;static WindowManager windows=new WindowManager();static Runnable listener;
+package dev.corner.bloom;import android.os.*;import android.view.*;import java.util.function.*;final class TapAccessibilityService {
+ static boolean connected=true,cancelNext,omitCallback;static int attempts,clicks,rejects,swallowed;static float lastX,lastY;static long lastStrokeMs,submittedAt;static View probe;static WindowManager windows=new WindowManager();static Runnable listener;
  static boolean available(){return connected;}static WindowManager overlayWindowManager(){return connected?windows:null;}
  static void setStateListener(Runnable r){listener=r;}static DeleteHold.Source captureDelete(){return null;}
- static void deleteStatus(String s){}static boolean tap(float x,float y,Runnable done){
-  attempts++;lastX=x;lastY=y;submittedAt=Handler.now;if(rejects>0){rejects--;return false;}
-  boolean blocked=probe!=null&&(probe.inputFlags&WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE)==0;
+ static String lastDeleteHint(){return "长按删除：尚未触发";}
+ static void deleteStatus(String s){}
+ static boolean tap(float x,float y,long strokeMs,Consumer<String> done){
+  attempts++;lastX=x;lastY=y;lastStrokeMs=strokeMs;submittedAt=Handler.now;if(rejects>0){rejects--;return false;}
+  boolean blocked=probe!=null&&probe.attached;
   if(blocked)swallowed++;boolean cancelled=cancelNext;cancelNext=false;
-  if(!omitCallback)new Handler(Looper.getMainLooper()).postDelayed(()->{if(!blocked&&!cancelled)clicks++;done.run();},48);
+  if(!omitCallback)new Handler(Looper.getMainLooper()).postDelayed(()->{
+   if(!blocked&&!cancelled)clicks++;
+   done.accept(cancelled?"系统取消补点":"系统已完成补点手势");
+  },strokeMs);
   return true;
  }
 }
@@ -231,6 +282,7 @@ public final class OverlayServiceProtocolTest {
  static void screen(OverlayService s,String action)throws Exception{((BroadcastReceiver)field(s,"screen")).onReceive(s,new Intent(action));}
  static OverlayService start()throws Exception{OverlayService s=new OverlayService();s.onCreate();check(s.onStartCommand(new Intent(),0,1)==Service.START_STICKY,"request normal sticky recovery");return s;}
  static void touch(OverlayService s,int a,long t)throws Exception{View h=(View)field(s,"handle");h.listener.onTouch(h,new MotionEvent(a,t));}
+ static void applyIme(OverlayService s,int height)throws Exception{WindowInsets.imeBottom=height;((View)field(s,"view")).requestApplyInsets();}
  static void finishAppLoads(OverlayService s)throws Exception{
   ((ExecutorService)field(s,"loader")).submit(()->{}).get(2,TimeUnit.SECONDS);Handler.advance(0);
  }
@@ -277,8 +329,38 @@ public final class OverlayServiceProtocolTest {
   check(view.apps.size()==12&&view.apps.get(5).id().equals(newApp+"/Main"),"saving a newly selected app also recovers a stale catalog");
   service.onDestroy();service.sendPackageEvent(Intent.ACTION_PACKAGE_CHANGED,false);
  }
+ static void keyboardFirstAndNarrowing()throws Exception {
+  WindowInsets.imeBottom=0;Prefs.data.clear();Prefs.data.put("width",48);Prefs.data.put("tap_through",true);Prefs.data.put("tap_diagnostics",true);
+  TapJournal.results.clear();
+  OverlayService s=start();
+  WindowManager.LayoutParams hp=(WindowManager.LayoutParams)field(s,"handleParams");
+  View h=(View)field(s,"handle");
+  check(hp.width==48&&hp.alpha==1f&&(hp.flags&WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE)==0,"full width handle when keyboard hidden");
+  applyIme(s,700);
+  check(hp.width==16&&hp.x==1064&&hp.alpha==1f&&(hp.flags&WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE)==0,"overlapping keyboard narrows handle to 16dp on right edge");
+  int addsBefore=s.windows.adds;
+  checkNow(s);
+  check(s.windows.adds==addsBefore,"narrowed handle counts as healthy without reattaching");
+
+  Prefs.data.put("keyboard_first",true);s.preferences.notifyChanged("keyboard_first");
+  check(hp.alpha==0f&&(hp.flags&WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE)!=0,"keyboard-first hides and disables handle while keyboard overlaps");
+  check(h.exclusionRects.isEmpty(),"keyboard-first releases system gesture exclusion rects");
+  addsBefore=s.windows.adds;checkNow(s);
+  check(s.windows.adds==addsBefore,"hidden keyboard-first handle counts as healthy without reattaching");
+
+  int attempts=TapAccessibilityService.attempts;
+  touch(s,MotionEvent.ACTION_DOWN,5000);touch(s,MotionEvent.ACTION_UP,5040);Handler.advance(300);
+  check(TapAccessibilityService.attempts==attempts,"keyboard-first ignores touches and never replays");
+
+  applyIme(s,0);
+  check(hp.width==48&&hp.alpha==1f&&(hp.flags&WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE)==0&&!h.exclusionRects.isEmpty(),"closing keyboard restores full visible touchable handle");
+  touch(s,MotionEvent.ACTION_DOWN,6000);touch(s,MotionEvent.ACTION_UP,6040);Handler.advance(100);
+  check(TapAccessibilityService.attempts==attempts+1,"taps replay again once keyboard closes");
+  check(TapJournal.results.contains("系统已完成补点手势"),"diagnostics records completed replay");
+  s.onDestroy();WindowInsets.imeBottom=0;Prefs.data.clear();
+ }
  public static void main(String[] args)throws Exception{
-  Prefs.data.clear();OverlayService s=start();
+  WindowInsets.imeBottom=0;Prefs.data.clear();OverlayService s=start();
   check(s.windows.attached.size()==2&&OverlayService.running,"initial pair attached");
   for(int i=0;i<20;i++)checkNow(s);
   check(s.windows.adds==2,"healthy checks never reorder windows");
@@ -306,8 +388,8 @@ public final class OverlayServiceProtocolTest {
   check(s.windows.adds==before,"repair never reattaches during injected tap");
   Handler.advance(2500);handle=(View)field(s,"handle");
   WindowManager.LayoutParams hp=(WindowManager.LayoutParams)field(s,"handleParams");
-  check(!(boolean)field(s,"replaying")&&hp.alpha==1&&handle.getAlpha()==1,"tap restores opacity and touchability");
-  check((hp.flags&WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE)==0&&s.windows.adds==before+2,"deferred repair preserves tap restoration");
+  check(!(boolean)field(s,"replaying")&&handle.attached&&hp.alpha==1&&handle.getAlpha()==1,"tap restores attached handle opacity and touchability");
+  check((hp.flags&WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE)==0&&s.windows.attached.size()==2,"deferred repair preserves tap restoration");
 
   s.windows.failUpdates=1;
   s.onConfigurationChanged(new android.content.res.Configuration());Handler.advance(500);
@@ -368,7 +450,7 @@ public final class OverlayServiceProtocolTest {
   WindowManager.LayoutParams placed=(WindowManager.LayoutParams)field(editing,"handleParams");
   check(placed.x==994&&placed.y==2187,"saved editor position uses the same real screen coordinates");
   editing.onDestroy();
-  // Regressions for keyboard keys near a fixed handle (not an IME emulator).
+  // Regressions for detached-handle replay (1.1.8 Choreographer removeViewImmediate -> dispatch -> re-add).
   Prefs.data.clear();Prefs.data.put("tap_through",true);View.frameDelay=80;
   OverlayService keyboard=start();View kh=(View)field(keyboard,"handle");TapAccessibilityService.probe=kh;
   Handler.advance(80);int attempts=TapAccessibilityService.attempts,clicks=TapAccessibilityService.clicks;
@@ -376,40 +458,41 @@ public final class OverlayServiceProtocolTest {
   kh.listener.onTouch(kh,new MotionEvent(MotionEvent.ACTION_DOWN,1000,1075,2320));
   kh.listener.onTouch(kh,new MotionEvent(MotionEvent.ACTION_UP,1400,1080,2323));
   Handler.advance(40);
-  check(TapAccessibilityService.attempts==attempts,"never inject on a timer before a delayed window traversal");
-  Handler.advance(180);
-  check(TapAccessibilityService.attempts==attempts+1&&TapAccessibilityService.clicks==clicks+1&&TapAccessibilityService.swallowed==0,"400ms press yields exactly one delivered replay after frames");
-  check(TapAccessibilityService.lastX==1075&&TapAccessibilityService.lastY==2320,"key target stays at DOWN despite release drift");
+  check(TapAccessibilityService.attempts==attempts,"never inject before delayed frame detaches handle");
+  Handler.advance(200);
+  check(TapAccessibilityService.attempts==attempts+1&&TapAccessibilityService.clicks==clicks+1&&TapAccessibilityService.swallowed==0,"400ms press yields one delivered replay with detached handle");
+  check(TapAccessibilityService.lastX==1080&&TapAccessibilityService.lastY==2323,"1.1.8 replays at release coordinates");
+  check(TapAccessibilityService.lastStrokeMs==24,"1.1.8 uses 24ms replay stroke");
   check(TapAccessibilityService.submittedAt-started>=160,"wait across both delayed frame boundaries");
+  check(kh.attached,"handle reattaches after replay completion");
   Handler.advance(80);View.frameDelay=16;
-  attempts=TapAccessibilityService.attempts;clicks=TapAccessibilityService.clicks;TapAccessibilityService.rejects=1;
-  touch(keyboard,MotionEvent.ACTION_DOWN,2000);touch(keyboard,MotionEvent.ACTION_UP,2050);Handler.advance(160);
-  check(TapAccessibilityService.attempts==attempts+2&&TapAccessibilityService.clicks==clicks+1,"retry one explicitly rejected request exactly once");
-  attempts=TapAccessibilityService.attempts;TapAccessibilityService.rejects=10;
-  touch(keyboard,MotionEvent.ACTION_DOWN,2200);touch(keyboard,MotionEvent.ACTION_UP,2250);Handler.advance(900);
-  check(TapAccessibilityService.attempts==attempts+2&&!(boolean)field(keyboard,"replaying"),"permanent rejection is bounded and restores handle");
+  attempts=TapAccessibilityService.attempts;TapAccessibilityService.rejects=1;
+  touch(keyboard,MotionEvent.ACTION_DOWN,2000);touch(keyboard,MotionEvent.ACTION_UP,2050);Handler.advance(400);
+  check(TapAccessibilityService.attempts==attempts+1&&!(boolean)field(keyboard,"replaying")&&kh.attached,"rejected request finishes cleanly without duplicate replay and restores handle");
   TapAccessibilityService.rejects=0;TapAccessibilityService.cancelNext=true;attempts=TapAccessibilityService.attempts;clicks=TapAccessibilityService.clicks;
-  touch(keyboard,MotionEvent.ACTION_DOWN,2400);touch(keyboard,MotionEvent.ACTION_UP,2450);Handler.advance(900);
-  check(TapAccessibilityService.attempts==attempts+1&&TapAccessibilityService.clicks==clicks,"accepted cancelled gesture is never replayed twice");
+  touch(keyboard,MotionEvent.ACTION_DOWN,2400);touch(keyboard,MotionEvent.ACTION_UP,2450);Handler.advance(400);
+  check(TapAccessibilityService.attempts==attempts+1&&TapAccessibilityService.clicks==clicks&&kh.attached,"accepted cancelled gesture is never replayed twice");
   TapAccessibilityService.omitCallback=true;attempts=TapAccessibilityService.attempts;
-  touch(keyboard,MotionEvent.ACTION_DOWN,2600);touch(keyboard,MotionEvent.ACTION_UP,2650);Handler.advance(900);
-  check(TapAccessibilityService.attempts==attempts+1&&!(boolean)field(keyboard,"replaying"),"missing callback restores handle without reinjection");
+  touch(keyboard,MotionEvent.ACTION_DOWN,2600);touch(keyboard,MotionEvent.ACTION_UP,2650);Handler.advance(400);
+  check(TapAccessibilityService.attempts==attempts+1&&!(boolean)field(keyboard,"replaying")&&kh.attached,"missing callback times out and restores handle without reinjection");
   TapAccessibilityService.omitCallback=false;View.omitFrames=true;attempts=TapAccessibilityService.attempts;
-  touch(keyboard,MotionEvent.ACTION_DOWN,2800);touch(keyboard,MotionEvent.ACTION_UP,2850);Handler.advance(900);
-  check(TapAccessibilityService.attempts==attempts&&!(boolean)field(keyboard,"replaying"),"missing frames restore handle without an unsafe timer injection");
+  touch(keyboard,MotionEvent.ACTION_DOWN,2800);touch(keyboard,MotionEvent.ACTION_UP,2850);Handler.advance(400);
+  check(TapAccessibilityService.attempts==attempts&&!(boolean)field(keyboard,"replaying")&&kh.attached,"missing frames time out and restore handle without unsafe injection");
   View.omitFrames=false;
   touch(keyboard,MotionEvent.ACTION_DOWN,3000);touch(keyboard,MotionEvent.ACTION_UP,3050);
-  screen(keyboard,Intent.ACTION_SCREEN_OFF);Handler.advance(900);
+  screen(keyboard,Intent.ACTION_SCREEN_OFF);Handler.advance(400);
   check(TapAccessibilityService.attempts==attempts,"screen-off invalidates queued frame callbacks");
   keyboard.onDestroy();Handler.advance(1000);TapAccessibilityService.probe=null;
   check(Handler.pending()==0,"keyboard replay leaves no callbacks after destroy");
-  System.out.println("Keyboard replay: slow press, DOWN anchor, delayed frames, bounded rejection, no repeat after cancellation/timeout, missing frames and screen-off passed (host fixtures).");
+  System.out.println("Keyboard replay: detached handle, 24ms stroke, release point, delayed frames, no duplicate replay, timeout and screen-off passed (host fixtures).");
   TapAccessibilityService.connected=false;Prefs.data.put("accessibility_overlay",true);Settings.allowed=false;
   OverlayService waiting=start();check(waiting.windows.adds==0&&!waiting.stopped&&OverlayService.statusHint.contains("暂停"),"startup waits for accessibility without adding a normal window");
   waiting.onDestroy();TapAccessibilityService.connected=true;Settings.allowed=true;Prefs.data.clear();
+  keyboardFirstAndNarrowing();
   appUpdates();
   System.out.println("Production OverlayService: delayed unlock, lost root, deferred repair, tap replay, failed relayout, sticky restart, explicit stop, partial attachment, retry limits and revoked permission passed (host fixtures).");
   System.out.println("Accessibility overlay: opt-in window type, manager/token, replay, disconnect without fallback, new/same-manager reconnect, lockscreen, normal mode switch and startup waiting passed (host fixtures).");
+  System.out.println("Keyboard-first & diagnostics: narrowing, hide/restore on IME, exclusion rects, and TapJournal recording passed (host fixtures).");
   System.out.println("App updates: 11 to 12 favorites, stable active gesture, app replacement, uninstall and manual refresh passed (host fixtures).");
  }
 }

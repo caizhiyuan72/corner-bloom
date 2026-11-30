@@ -15,6 +15,8 @@ import java.util.concurrent.*;
 public final class OverlayService extends Service {
     static final String STOP="dev.corner.bloom.STOP";
     static final String RESTORE="dev.corner.bloom.RESTORE",CHECK="dev.corner.bloom.CHECK";
+    private static final long REPLAY_STROKE_MS=24;
+    private static final long REPLAY_TIMEOUT_MS=250;
     static volatile boolean running;
     static volatile String statusHint="角落手势未开启";
     private static boolean positionEditing;
@@ -40,6 +42,11 @@ public final class OverlayService extends Service {
     private final OverlayRecovery recovery=new OverlayRecovery();
     private final Runnable healthCheck=()->checkWindows();
     private int replayGeneration;
+    private long replayStartedAt;
+    private Choreographer.FrameCallback replayFrame;
+    private Runnable replayTimeout;
+    private TapJournal.Sample sample;
+    private int imeHeight;
     private int screenW,screenH;
     private RectF trigger;
     private List<AppEntry> all=new ArrayList<>();
@@ -49,6 +56,10 @@ public final class OverlayService extends Service {
     private final ExecutorService loader=Executors.newSingleThreadExecutor();
     private int generation;
     private final android.content.SharedPreferences.OnSharedPreferenceChangeListener changes=(sp,key)->{
+        if("tap_diagnostics".equals(key)){
+            if(!prefs.get(key,false))sample=null;
+            return;
+        }
         if("hide_recents".equals(key)||"start_on_boot".equals(key)||"boot_failed".equals(key)||"overlay_enabled".equals(key))return;
         if(view==null)return;
         if("accessibility_overlay".equals(key)){
@@ -57,8 +68,8 @@ public final class OverlayService extends Service {
         if(deleteHold!=null)deleteHold.cancel();
         cancelTapReplay();
         touching=false;view.reset();
-        List<AppEntry> favorites = applyFavorites();
-        if ("apps".equals(key) && favorites.size() < prefs.selected().size()) loadApps();
+        List<AppEntry> favorites=applyFavorites();
+        if("apps".equals(key)&&favorites.size()<prefs.selected().size())loadApps();
         measure();layoutWindows();showExpanded(false);
         recovery.request(false);scheduleHealth(0);
     };
@@ -77,10 +88,11 @@ public final class OverlayService extends Service {
         windowWm=wm;
         editorChanged=()->main.post(this::checkWindows);
         screenOff=!((PowerManager)getSystemService(POWER_SERVICE)).isInteractive();
-        tapClassifier=new TapClassifier(Math.max(dp(8),ViewConfiguration.get(this).getScaledTouchSlop()),
-                ViewConfiguration.getLongPressTimeout());
+        float touchSlop=ViewConfiguration.get(this).getScaledTouchSlop();
+        long longPressTimeout=ViewConfiguration.getLongPressTimeout();
+        tapClassifier=new TapClassifier(dp(1),touchSlop,longPressTimeout);
         deleteHold=new DeleteHold((action,delay)->main.postDelayed(action,delay),
-                ViewConfiguration.getLongPressTimeout(),80,Math.max(dp(8),ViewConfiguration.get(this).getScaledTouchSlop()));
+                longPressTimeout,80,Math.max(dp(8),touchSlop));
         TapAccessibilityService.setStateListener(()->main.post(()->{
             if(view==null)return;
             deleteHold.cancel();
@@ -101,7 +113,7 @@ public final class OverlayService extends Service {
         startForeground(7,notification.build());
         IntentFilter filter=new IntentFilter();filter.addAction(Intent.ACTION_SCREEN_OFF);filter.addAction(Intent.ACTION_SCREEN_ON);filter.addAction(Intent.ACTION_USER_PRESENT);
         if(Build.VERSION.SDK_INT>=33)registerReceiver(screen,filter,Context.RECEIVER_NOT_EXPORTED);else registerReceiver(screen,filter);
-        packageReceiver = AppEntry.watchPackages(this, () -> { if (view != null) loadApps(); });
+        packageReceiver=AppEntry.watchPackages(this,()->{if(view!=null)loadApps();});
         getSharedPreferences("bloom",MODE_PRIVATE).registerOnSharedPreferenceChangeListener(changes);
     }
     @Override public int onStartCommand(Intent intent,int flags,int startId){
@@ -121,7 +133,7 @@ public final class OverlayService extends Service {
         if(view==null){
             view=new BloomView(this,prefs,true,new BloomView.Host(){
                 public void expand(){showExpanded(true);}
-                public void collapse(){showExpanded(false);}
+                public void collapse(){showExpanded(false);syncKeyboardHandle();}
                 public void launch(AppEntry app){
                     view.reset();showExpanded(false);
                     Intent launch=new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
@@ -132,6 +144,9 @@ public final class OverlayService extends Service {
             // Only the permanent corner handle owns the original gesture. While the
             // launcher is visible, consume independent background taps in this canvas.
             view.setOnTouchListener((v,event)->true);
+            if(Build.VERSION.SDK_INT>=30)view.setOnApplyWindowInsetsListener((v,insets)->{
+                imeHeight=keyboardHeight(insets);syncKeyboardHandle();return insets;
+            });
             measure();
             params=new WindowManager.LayoutParams(1,1,WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
                     WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE|WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE|WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM
@@ -146,7 +161,12 @@ public final class OverlayService extends Service {
             if(Build.VERSION.SDK_INT>=30)params.setFitInsetsTypes(0);
             params.x=0;params.y=0;params.width=screenW;params.height=screenH;params.alpha=0;
             handle=new CornerHandleView(this,prefs);
-            handle.setOnTouchListener((v,event)->forwardHandleTouch(event));
+            handle.setOnTouchListener((v,event)->{
+                boolean consumed=forwardHandleTouch(event);
+                int actionMasked=event.getActionMasked();
+                if(actionMasked==MotionEvent.ACTION_UP||actionMasked==MotionEvent.ACTION_CANCEL)syncKeyboardHandle();
+                return consumed;
+            });
             handleParams=new WindowManager.LayoutParams((int)trigger.width(),(int)trigger.height(),
                     WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
                     WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE|WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM
@@ -159,7 +179,7 @@ public final class OverlayService extends Service {
             if(Build.VERSION.SDK_INT>=28)handleParams.layoutInDisplayCutoutMode=WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
             if(Build.VERSION.SDK_INT>=30)handleParams.setFitInsetsTypes(0);
             loadApps();
-        } else if (RESTORE.equals(action)) loadApps();
+        }else if(RESTORE.equals(action))loadApps();
         recovery.request(RESTORE.equals(action));checkWindows();
         return START_STICKY;
     }
@@ -170,16 +190,15 @@ public final class OverlayService extends Service {
                     &&!((KeyguardManager)getSystemService(KEYGUARD_SERVICE)).isKeyguardLocked();
         }
         public boolean busy(){
-            return added&&handleAdded&&view.isAttachedToWindow()&&handle.isAttachedToWindow()
-                    &&(touching||replaying||view.interactionActive());
+            return added&&view.isAttachedToWindow()
+                    &&(replaying||(handleAdded&&handle.isAttachedToWindow()&&(touching||view.interactionActive())));
         }
         public boolean healthy(){
             return !windowBroken&&params.type==windowType()
                     &&(!accessibilityOverlay()||windowWm==TapAccessibilityService.overlayWindowManager())
                     &&added&&handleAdded&&view.isAttachedToWindow()&&handle.isAttachedToWindow()
                     &&view.getVisibility()==View.VISIBLE&&handle.getVisibility()==View.VISIBLE
-                    &&handle.getAlpha()==1f&&handleParams.alpha==1f&&params.alpha==0f
-                    &&(handleParams.flags&WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE)==0;
+                    &&handle.getAlpha()==1f&&params.alpha==0f&&keyboardHandleMatches();
         }
         public void hide(){
             if(view.getVisibility()==View.VISIBLE||handle.getVisibility()==View.VISIBLE)resetInteraction();
@@ -255,6 +274,12 @@ public final class OverlayService extends Service {
                 // Keep canvas below its input handle; neither window moves on a gesture.
                 windowWm.addView(view,params);added=true;
                 windowWm.addView(handle,handleParams);handleAdded=true;
+                if(Build.VERSION.SDK_INT>=30){
+                    imeHeight=0;
+                    try{imeHeight=keyboardHeight(windowWm.getCurrentWindowMetrics().getWindowInsets());}
+                    catch(RuntimeException e){android.util.Log.w("CornerBloom","Initial keyboard bounds unavailable",e);}
+                    view.requestApplyInsets();
+                }
             }
             measure();
             view.setVisibility(View.VISIBLE);handle.setVisibility(View.VISIBLE);handle.setAlpha(1f);
@@ -280,41 +305,74 @@ public final class OverlayService extends Service {
         final int request=++generation;
         loader.execute(()->{
             List<AppEntry> loaded=AppEntry.load(this);
-            main.post(() -> {
-                if (request != generation || view == null) return;
-                all = loaded;
-                appsPending = true;
+            main.post(()->{
+                if(request!=generation||view==null)return;
+                all=loaded;
+                appsPending=true;
                 // The current gesture must keep the same app order until release.
-                if (!touching && !view.interactionActive()) applyFavorites();
+                if(!touching&&!view.interactionActive())applyFavorites();
             });
         });
     }
-    private List<AppEntry> applyFavorites() {
-        List<AppEntry> favorites = AppEntry.favorites(all, prefs);
+    private List<AppEntry> applyFavorites(){
+        List<AppEntry> favorites=AppEntry.favorites(all,prefs);
         view.setApps(favorites);
-        appsPending = false;
+        appsPending=false;
         return favorites;
     }
     private float dp(float n){return n*getResources().getDisplayMetrics().density;}
     private boolean tapThroughReady(){return prefs.get("tap_through",false)&&TapAccessibilityService.available();}
+    private void finishSample(String result){
+        if(sample==null)return;
+        if(prefs.get("tap_diagnostics",false)){
+            if(replaying)sample.replayFinished(SystemClock.uptimeMillis()-replayStartedAt);
+            TapJournal.get(this).save(sample,result);
+        }
+        sample=null;
+    }
     private boolean forwardHandleTouch(MotionEvent event){
-        if(replaying)return true;
+        if(event.getActionMasked()==MotionEvent.ACTION_DOWN&&!touching&&keyboardOwnsHandle())return true;
+        if(replaying){
+            if(sample!=null&&event.getActionMasked()==MotionEvent.ACTION_DOWN)sample.entryDownDuringReplay();
+            return true;
+        }
         int action=event.getActionMasked();float x=event.getRawX(),y=event.getRawY();
         if(action==MotionEvent.ACTION_DOWN){
-            if (appsPending && !view.interactionActive()) applyFavorites();
+            if(appsPending&&!view.interactionActive())applyFavorites();
             touching=true;
+        }else if(action==MotionEvent.ACTION_UP||action==MotionEvent.ACTION_CANCEL)touching=false;
+        if(action==MotionEvent.ACTION_DOWN){
+            finishSample("新触摸开始前未收到松手");
+            if(prefs.get("tap_diagnostics",false)){
+                sample=new TapJournal.Sample(x,y,event.getEventTime(),screenW,screenH,dp(1),
+                        ViewConfiguration.get(this).getScaledTouchSlop(),ViewConfiguration.getLongPressTimeout());
+            }
         }
-        else if(action==MotionEvent.ACTION_UP||action==MotionEvent.ACTION_CANCEL)touching=false;
-        if(action==MotionEvent.ACTION_DOWN)deleteHold.down(x,y,deleteSource(x,y));
-        else if(action==MotionEvent.ACTION_MOVE){
+        if(sample!=null){
+            for(int h=0;h<event.getHistorySize();h++)
+                sample.travel(x+event.getHistoricalX(h)-event.getX(),y+event.getHistoricalY(h)-event.getY());
+            sample.point(x,y,event.getEventTime());
+        }
+        if(action==MotionEvent.ACTION_CANCEL)finishSample("系统取消原始触摸");
+        if(action==MotionEvent.ACTION_POINTER_DOWN)finishSample("多指触摸");
+        if(action==MotionEvent.ACTION_DOWN){
+            DeleteHold.Source source=deleteSource(x,y);
+            if(sample!=null&&prefs.get("hold_delete",false))
+                sample.deleteState(source!=null?"删除键已就绪":TapAccessibilityService.lastDeleteHint());
+            deleteHold.down(x,y,source);
+        }else if(action==MotionEvent.ACTION_MOVE){
             for(int h=0;h<event.getHistorySize();h++)
                 deleteHold.move(x+event.getHistoricalX(h)-event.getX(),y+event.getHistoricalY(h)-event.getY());
             deleteHold.move(x,y);
         }else if(action==MotionEvent.ACTION_POINTER_DOWN||action==MotionEvent.ACTION_CANCEL)deleteHold.cancel();
         boolean deleted=deleteHold.claimed();
+        DeleteHold.Source pendingDelete=action==MotionEvent.ACTION_UP?deleteHold.pendingSource():null;
         if(action==MotionEvent.ACTION_UP||action==MotionEvent.ACTION_CANCEL)deleted=deleteHold.release();
-        if(deleted&&(action==MotionEvent.ACTION_UP||action==MotionEvent.ACTION_CANCEL))
+        if(deleted&&(action==MotionEvent.ACTION_UP||action==MotionEvent.ACTION_CANCEL)){
+            if(sample!=null)sample.deleteState(TapAccessibilityService.lastDeleteHint());
+            finishSample("长按删除已接管");
             TapAccessibilityService.deleteStatus("已停止发送删除键");
+        }
         if(deleted){tapClassifier.cancel();view.cancelGesture();return true;}
         if(action==MotionEvent.ACTION_DOWN)tapClassifier.begin(x,y,event.getEventTime());
         else if(action==MotionEvent.ACTION_MOVE){
@@ -323,13 +381,23 @@ public final class OverlayService extends Service {
                 tapClassifier.move(x+event.getHistoricalX(h)-event.getX(),y+event.getHistoricalY(h)-event.getY());
             tapClassifier.move(x,y);
         }else if(action==MotionEvent.ACTION_CANCEL||action==MotionEvent.ACTION_POINTER_DOWN)tapClassifier.cancel();
-        boolean tap=action==MotionEvent.ACTION_UP&&tapClassifier.finish(x,y,event.getEventTime())&&!view.gestureActive();
+        boolean gestureActive=view.gestureActive();
+        boolean tap=action==MotionEvent.ACTION_UP&&tapClassifier.finish(x,y,event.getEventTime())&&!gestureActive;
         boolean consumed=view.onTouchEvent(event);
         if(view.gestureActive())deleteHold.cancel();
-        // Keyboard keys are chosen at DOWN. Small release jitter must not move a
-        // valid tap into a neighbour, outside the key, or into the navigation area.
-        if(tap&&tapThroughReady())replayTap(tapClassifier.downX(),tapClassifier.downY());
+        if(tap&&tapThroughReady()){
+            if(keyboardOwnsHandle()||(pendingDelete!=null&&!editorStillValid(pendingDelete)))
+                finishSample("轻点已取消：键盘或输入框已变化");
+            else replayTap(x,y);
+        }else if(action==MotionEvent.ACTION_UP){
+            if(gestureActive)finishSample("上滑展开");
+            else if(!tap)finishSample(tapClassifier.reason());
+            else finishSample(prefs.get("tap_through",false)?"无障碍服务未就绪":"轻点穿透已关闭");
+        }
         return consumed;
+    }
+    private boolean editorStillValid(DeleteHold.Source source){
+        try{return source.valid();}catch(RuntimeException e){return false;}
     }
     private DeleteHold.Source deleteSource(float x,float y){
         if(!deletePositionReady(x,y))return null;
@@ -343,11 +411,11 @@ public final class OverlayService extends Service {
     private boolean deletePositionReady(float x,float y){
         if(Build.VERSION.SDK_INT<33||!prefs.get("hold_delete",false)||!tapThroughReady())return false;
         if(prefs.get("delete_w",0)!=screenW||prefs.get("delete_h",0)!=screenH){TapAccessibilityService.deleteStatus("请重新标记删除键");return false;}
-        if(Math.abs(x-prefs.get("delete_x",-1000))>dp(36)||Math.abs(y-prefs.get("delete_y",-1000))>dp(24)){
+        if(!insideDeleteMark(x,y)){
             TapAccessibilityService.deleteStatus("当前按下位置不在删除键标记范围");return false;
         }
         try{
-            WindowMetrics metrics=wm.getCurrentWindowMetrics();
+            WindowMetrics metrics=windowWm.getCurrentWindowMetrics();
             WindowInsets insets=metrics.getWindowInsets();
             if(!insets.isVisible(WindowInsets.Type.ime())){TapAccessibilityService.deleteStatus("未检测到键盘");return false;}
             int keyboardHeight=insets.getInsets(WindowInsets.Type.ime()).bottom;
@@ -357,48 +425,69 @@ public final class OverlayService extends Service {
             return matches;
         }catch(RuntimeException e){TapAccessibilityService.deleteStatus("暂时无法检测键盘");return false;}
     }
-    private void replayTap(float x,float y){
-        if(!handleAdded||replaying)return;
-        replaying=true;final int request=++replayGeneration;
-        final long started=SystemClock.uptimeMillis();
-        // Make the actual WINDOW transparent and non-touchable before injecting.
-        // View alpha alone would still leave an obscuring input window on Android 12+.
-        handleParams.alpha=0;handleParams.flags|=WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
-        try{windowWm.updateViewLayout(handle,handleParams);}catch(RuntimeException e){recordWindowFailure(e);cancelTapReplay();return;}
-        Runnable restore=()->{if(request==replayGeneration)cancelTapReplay();};
-        // updateViewLayout schedules a traversal; a fixed timer alone can run
-        // before that traversal on a busy UI thread. Cross two frame boundaries
-        // so at least one traversal can apply the non-touchable input window.
-        handle.postOnAnimation(()->{
-            if(request!=replayGeneration||!replaying)return;
-            handle.postOnAnimation(()->{
-                if(request!=replayGeneration||!replaying)return;
-                main.postDelayed(()->dispatchTapReplay(request,x,y,0),
-                        Math.max(0,32-(SystemClock.uptimeMillis()-started)));
-            });
-        });
-        // Also restore if a vendor accessibility implementation omits its callback.
-        main.postDelayed(restore,800);
+    private boolean insideDeleteMark(float x,float y){
+        return Math.abs(x-prefs.get("delete_x",-1000))<=dp(36)&&Math.abs(y-prefs.get("delete_y",-1000))<=dp(24);
     }
-    private void dispatchTapReplay(int request,float x,float y,int attempt){
+    private void replayTap(float x,float y){
+        if(!handleAdded||!handle.isAttachedToWindow()||replaying){finishSample("入口不可用");return;}
+        replaying=true;replayStartedAt=SystemClock.uptimeMillis();
+        final int request=++replayGeneration;
+        replayFrame=frameTimeNanos->{
+            if(request!=replayGeneration)return;
+            try{
+                windowWm.removeViewImmediate(handle);handleAdded=false;
+                replayFrame=nextFrameNanos->{replayFrame=null;dispatchReplay(request,x,y);};
+                Choreographer.getInstance().postFrameCallback(replayFrame);
+            }catch(RuntimeException e){
+                finishReplay(request,"入口窗口未能让出触摸");recordWindowFailure(e);
+            }
+        };
+        Choreographer.getInstance().postFrameCallback(replayFrame);
+        replayTimeout=()->finishReplay(request,"等待入口让出触摸超时");
+        main.postDelayed(replayTimeout,REPLAY_TIMEOUT_MS);
+    }
+    private void dispatchReplay(int request,float x,float y){
         if(request!=replayGeneration||!replaying)return;
-        if(!tapThroughReady()){cancelTapReplay();return;}
-        Runnable restore=()->{if(request==replayGeneration)cancelTapReplay();};
+        long elapsed=SystemClock.uptimeMillis()-replayStartedAt;
+        if(elapsed>=REPLAY_TIMEOUT_MS){finishReplay(request,"等待入口让出触摸超时");return;}
+        if(handle.isAttachedToWindow()){finishReplay(request,"入口窗口未能让出触摸");return;}
+        if(!running||!prefs.get("overlay_enabled",false)||!recoveryHost.unlocked()||positionEditing||!recoveryHost.permitted()){
+            finishReplay(request,"入口或服务状态发生变化");return;
+        }
+        if(keyboardOwnsHandle()){finishReplay(request,"键盘优先：已取消补点");return;}
+        if(!tapThroughReady()){finishReplay(request,"派发前服务不可用");return;}
+        main.removeCallbacks(replayTimeout);
+        replayTimeout=()->finishReplay(request,"等待系统补点回调超时");
+        main.postDelayed(replayTimeout,REPLAY_TIMEOUT_MS+REPLAY_STROKE_MS);
+        if(sample!=null)sample.replayDispatching(elapsed,REPLAY_STROKE_MS);
         try{
-            if(TapAccessibilityService.tap(x,y,restore))return;
-        }catch(RuntimeException e){restore.run();return;}
-        // Only a request explicitly NOT accepted by Android can be retried.
-        // A completed/cancelled/timed-out accepted gesture might already have
-        // reached the keyboard: replaying it could send or submit twice.
-        if(attempt==0)main.postDelayed(()->dispatchTapReplay(request,x,y,1),32);
-        else restore.run();
+            if(!TapAccessibilityService.tap(x,y,REPLAY_STROKE_MS,result->finishReplay(request,result)))
+                finishReplay(request,"系统拒绝补点");
+        }catch(RuntimeException e){finishReplay(request,"派发补点异常");}
+    }
+    private void finishReplay(int request,String result){
+        if(request!=replayGeneration||!replaying)return;
+        finishSample(result);
+        cancelTapReplay();
+        if(!running||!prefs.get("overlay_enabled",false)||!recoveryHost.unlocked()||positionEditing||!recoveryHost.permitted()
+                ||(accessibilityOverlay()&&windowWm!=TapAccessibilityService.overlayWindowManager())){
+            checkWindows();return;
+        }
+        if(handle.isAttachedToWindow()){handleAdded=true;syncKeyboardHandle();return;}
+        configureHandle();
+        try{
+            windowWm.addView(handle,handleParams);handleAdded=true;
+            updateHandleExclusion();
+        }catch(RuntimeException e){recordWindowFailure(e);}
+    }
+    private void clearReplayCallbacks(){
+        if(replayFrame!=null){Choreographer.getInstance().removeFrameCallback(replayFrame);replayFrame=null;}
+        if(replayTimeout!=null){main.removeCallbacks(replayTimeout);replayTimeout=null;}
     }
     private void cancelTapReplay(){
-        replayGeneration++;replaying=false;
+        finishSample("入口或服务状态发生变化");
+        replayGeneration++;replaying=false;clearReplayCallbacks();
         if(tapClassifier!=null)tapClassifier.cancel();
-        if(handleParams==null)return;
-        handleParams.alpha=1;handleParams.flags&=~WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
-        if(handleAdded){try{windowWm.updateViewLayout(handle,handleParams);}catch(RuntimeException e){recordWindowFailure(e);}}
     }
     private void measure(){
         DisplayMetrics metrics=new DisplayMetrics();wm.getDefaultDisplay().getRealMetrics(metrics);
@@ -409,30 +498,59 @@ public final class OverlayService extends Service {
         trigger=new RectF(dp(p.left),dp(p.top),dp(p.right),dp(p.bottom));
         view.overlayBounds(screenW,screenH,trigger);
     }
+    private int keyboardHeight(WindowInsets insets){
+        int ime=WindowInsets.Type.ime();
+        return insets.isVisible(ime)?insets.getInsets(ime).bottom:0;
+    }
+    private int handleWidth(){
+        int width=(int)trigger.width();
+        return keyboardOverlapsHandle()?Math.min(width,Math.round(dp(16))):width;
+    }
+    private boolean keyboardOverlapsHandle(){return imeHeight>0&&trigger.bottom>screenH-imeHeight;}
+    private boolean keyboardFirst(){return prefs.get("keyboard_first",false);}
+    private boolean keyboardOwnsHandle(){return keyboardFirst()&&keyboardOverlapsHandle();}
+    private boolean keyboardHandleMatches(){
+        boolean owned=keyboardOwnsHandle();
+        return handleParams.width==handleWidth()
+                &&handleParams.alpha==(owned?0f:1f)
+                &&((handleParams.flags&WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE)!=0)==owned;
+    }
+    private void syncKeyboardHandle(){
+        if(!handleAdded||restoring||destroying||touching||replaying||view.interactionActive()||keyboardHandleMatches())return;
+        layoutWindows();
+    }
+    private void configureHandle(){
+        if(!tapThroughReady()||keyboardFirst())handleParams.flags|=WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM;
+        else handleParams.flags&=~WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM;
+        if(keyboardOwnsHandle()){
+            handleParams.alpha=0f;handleParams.flags|=WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
+        }else{
+            handleParams.alpha=1f;handleParams.flags&=~WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
+        }
+        handleParams.width=handleWidth();
+        handleParams.height=(int)trigger.height();
+        handleParams.x=(int)trigger.left+(int)trigger.width()-handleParams.width;
+        handleParams.y=(int)trigger.top;
+    }
+    private void updateHandleExclusion(){
+        handle.invalidate();
+        if(Build.VERSION.SDK_INT>=29)handle.setSystemGestureExclusionRects(keyboardOwnsHandle()?Collections.emptyList():
+                Collections.singletonList(new Rect(0,0,handleParams.width,handleParams.height)));
+    }
     // Called only for configuration/preferences. Gesture callbacks NEVER resize or move
     // either window: the input handle and the rendering surface have independent bounds.
     private boolean layoutWindows(){
         if(view==null||params==null)return false;
-        // Above the IME only when replaying taps is actually available; otherwise
-        // keep the keyboard-first behavior of the previous release.
-        if(tapThroughReady())params.flags&=~WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM;
-        else params.flags|=WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM;
+        // Above the IME only when replaying taps is actually available and keyboard-first is off.
+        if(!tapThroughReady()||keyboardFirst())params.flags|=WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM;
+        else params.flags&=~WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM;
         params.x=0;params.y=0;params.width=screenW;params.height=screenH;
-        if(handleParams!=null){
-            if(tapThroughReady())handleParams.flags&=~WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM;
-            else handleParams.flags|=WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM;
-            handleParams.x=(int)trigger.left;handleParams.y=(int)trigger.top;
-            handleParams.width=(int)trigger.width();handleParams.height=(int)trigger.height();
-        }
+        if(handleParams!=null)configureHandle();
         try{
             if(added)windowWm.updateViewLayout(view,params);
             if(handleAdded)windowWm.updateViewLayout(handle,handleParams);
         }catch(RuntimeException e){recordWindowFailure(e);return false;}
-        if(handle!=null){
-            handle.invalidate();
-            if(Build.VERSION.SDK_INT>=29)handle.setSystemGestureExclusionRects(Collections.singletonList(
-                    new Rect(0,0,(int)trigger.width(),(int)trigger.height())));
-        }
+        if(handle!=null)updateHandleExclusion();
         return true;
     }
     private void showExpanded(boolean expanded){
@@ -450,6 +568,7 @@ public final class OverlayService extends Service {
         recovery.request(false);scheduleHealth(0);
     }
     @Override public void onDestroy(){
+        finishSample("服务已停止");clearReplayCallbacks();
         destroying=true;
         editorChanged=null;
         if(deleteHold!=null)deleteHold.cancel();

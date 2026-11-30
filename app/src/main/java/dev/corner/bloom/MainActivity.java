@@ -126,7 +126,7 @@ public final class MainActivity extends Activity {
         divider(services);
         navigationRow(services,"后台与启动","开机启动与最近任务",this::showBackgroundSettings);
         gap(content,5);
-        TextView version=text("角落绽放  1.0.2",12,MUTED);version.setGravity(Gravity.CENTER);
+        TextView version=text("角落绽放  1.1.8",12,MUTED);version.setGravity(Gravity.CENTER);
         content.addView(version);
         pages=new PageHost(this,BG);applyInsets(pages);pages.setRoot(scroll);setContentView(pages);
     }
@@ -256,6 +256,8 @@ public final class MainActivity extends Activity {
             if(checked&&!TapAccessibilityService.available())startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS));
         });
         divider(tap);
+        toggle(tap,"键盘优先（不补点）","keyboard_first",false);
+        divider(tap);
         Switch hold=preferenceSwitch(tap,"按住删除键连续删","hold_delete",false);hold.setEnabled(Build.VERSION.SDK_INT>=33);
         hold.setOnCheckedChangeListener((v,checked)->{
             prefs.set("hold_delete",checked);
@@ -265,7 +267,7 @@ public final class MainActivity extends Activity {
             }
             TapAccessibilityService.updateDeleteMode(checked);refreshTapHint();
         });
-        tap.addView(text("需无障碍服务，无需 Root。长按删除支持 Android 13+，先标记键盘删除键；更换键盘布局后需重新标记。",12,MUTED));
+        tap.addView(text("Android 11 及以上检测到键盘覆盖入口时，触摸区收窄到亮条附近。键盘其余位置直接接收轻点和长按，亮条内仍可轻点穿透或上滑。Android 13 及以上可标记亮条内的长按连删位置。",12,MUTED));
         gap(tap,12);
         holdTest=new EditText(this);holdTest.setTextColor(INK);holdTest.setTextSize(14);
         holdTest.setText("在这里测试长按删除，松手后应该停止。");holdTest.setMinLines(2);tap.addView(holdTest,new LinearLayout.LayoutParams(-1,-2));
@@ -275,8 +277,43 @@ public final class MainActivity extends Activity {
             if(!hold.isChecked()){hold.setChecked(true);if(!TapAccessibilityService.available())return;}beginCalibration();
         });
         tapHint=text("",12,MUTED);body.addView(tapHint);refreshTapHint();gap(body,16);
+        section(body,"点击诊断");LinearLayout diagnostics=card(body);
+        toggle(diagnostics,"记录右下角入口触摸","tap_diagnostics",false);
+        diagnostics.addView(text("本机保留最近 3000 条入口触摸。补点回调不代表下层控件已响应。",12,MUTED));
+        Button recent=button("查看最近记录",false);diagnostics.addView(recent);
+        recent.setOnClickListener(v->showRecentTaps());
+        Button export=button("导出诊断日志",false);diagnostics.addView(export);
+        export.setOnClickListener(v->{
+            try{
+                startActivityForResult(new Intent(Intent.ACTION_CREATE_DOCUMENT)
+                        .addCategory(Intent.CATEGORY_OPENABLE)
+                        .setType("application/octet-stream")
+                        .putExtra(Intent.EXTRA_TITLE,"角落绽放-点击诊断-"+System.currentTimeMillis()+".jsonl"),601);
+            }catch(ActivityNotFoundException e){journalStatus("系统文件选择器不可用");}
+        });
+        Button clear=button("清空本机记录",false);diagnostics.addView(clear);
+        clear.setOnClickListener(v->new AlertDialog.Builder(this).setTitle("清空本机诊断记录？")
+                .setNegativeButton("取消",null)
+                .setPositiveButton("清空",(d,w)->TapJournal.get(this).clear(this::journalStatus)).show());
         Button accessibility=button("系统无障碍设置",false);body.addView(accessibility,new LinearLayout.LayoutParams(-1,dp(48)));
         accessibility.setOnClickListener(v->startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)));
+    }
+    private void journalStatus(String message){
+        if(!isDestroyed())Toast.makeText(this,message,Toast.LENGTH_LONG).show();
+    }
+    private void showRecentTaps(){
+        TapJournal.get(this).recent(items->{
+            if(isFinishing()||isDestroyed())return;
+            if(items.isEmpty()){journalStatus("暂无记录。开启记录后，在右下角入口轻点一次。");return;}
+            String[] labels=new String[items.size()];
+            for(int i=0;i<items.size();i++)labels[i]=items.get(i).label;
+            new AlertDialog.Builder(this).setTitle("最近的入口触摸").setItems(labels,null).setPositiveButton("关闭",null).show();
+        },this::journalStatus);
+    }
+    @Override protected void onActivityResult(int requestCode,int resultCode,Intent data){
+        super.onActivityResult(requestCode,resultCode,data);
+        if(requestCode!=601||resultCode!=RESULT_OK||data==null||data.getData()==null)return;
+        TapJournal.get(this).export(data.getData(),this::journalStatus);
     }
     private void showPositionEditor(){
         if(!ready){Toast.makeText(this,"应用列表还在读取，请稍等",Toast.LENGTH_SHORT).show();return;}

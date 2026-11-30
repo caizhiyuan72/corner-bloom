@@ -27,11 +27,12 @@ public final class DeleteHold {
             if(!source.valid()){cancel();return;}
             // Claim before sending: release must never turn this hold into a tap.
             claimed=true;
-            if(!source.erase()){cancel();return;}
-        }catch(RuntimeException e){cancel();return;}
-        timer.later(()->pulse(request),interval);
+            if(source.erase())timer.later(()->pulse(request),interval);
+            else cancel();
+        }catch(RuntimeException e){cancel();}
     }
     public void cancel(){generation++;source=null;}
     public boolean claimed(){return claimed;}
+    Source pendingSource(){return claimed?null:source;}
     public boolean release(){boolean result=claimed;cancel();claimed=false;return result;}
 }
