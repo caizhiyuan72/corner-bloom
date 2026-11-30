@@ -186,9 +186,10 @@ package android.view;public class MotionEvent {
 "android/view/Display.java": "package android.view;public class Display {public void getRealMetrics(android.util.DisplayMetrics d){}}",
 "android/view/WindowInsets.java": """
 package android.view;public class WindowInsets {
+ public static boolean imeVisible;
  public static int imeBottom;
  public static class Type {public static int ime(){return 1;}}
- public boolean isVisible(int t){return imeBottom>0;}
+ public boolean isVisible(int t){return imeVisible||imeBottom>0;}
  public Insets getInsets(int t){Insets i=new Insets();i.bottom=imeBottom;return i;}
  public static class Insets {public int bottom;}
 }
@@ -282,7 +283,8 @@ public final class OverlayServiceProtocolTest {
  static void screen(OverlayService s,String action)throws Exception{((BroadcastReceiver)field(s,"screen")).onReceive(s,new Intent(action));}
  static OverlayService start()throws Exception{OverlayService s=new OverlayService();s.onCreate();check(s.onStartCommand(new Intent(),0,1)==Service.START_STICKY,"request normal sticky recovery");return s;}
  static void touch(OverlayService s,int a,long t)throws Exception{View h=(View)field(s,"handle");h.listener.onTouch(h,new MotionEvent(a,t));}
- static void applyIme(OverlayService s,int height)throws Exception{WindowInsets.imeBottom=height;((View)field(s,"view")).requestApplyInsets();}
+ static void applyIme(OverlayService s,boolean visible,int height)throws Exception{WindowInsets.imeVisible=visible;WindowInsets.imeBottom=height;((View)field(s,"view")).requestApplyInsets();}
+ static void applyIme(OverlayService s,int height)throws Exception{applyIme(s,height>0,height);}
  static void finishAppLoads(OverlayService s)throws Exception{
   ((ExecutorService)field(s,"loader")).submit(()->{}).get(2,TimeUnit.SECONDS);Handler.advance(0);
  }
@@ -330,7 +332,7 @@ public final class OverlayServiceProtocolTest {
   service.onDestroy();service.sendPackageEvent(Intent.ACTION_PACKAGE_CHANGED,false);
  }
  static void keyboardFirstAndNarrowing()throws Exception {
-  WindowInsets.imeBottom=0;Prefs.data.clear();Prefs.data.put("width",48);Prefs.data.put("tap_through",true);Prefs.data.put("tap_diagnostics",true);
+  WindowInsets.imeVisible=false;WindowInsets.imeBottom=0;Prefs.data.clear();Prefs.data.put("width",48);Prefs.data.put("tap_through",true);Prefs.data.put("tap_diagnostics",true);
   TapJournal.results.clear();
   OverlayService s=start();
   WindowManager.LayoutParams hp=(WindowManager.LayoutParams)field(s,"handleParams");
@@ -346,18 +348,25 @@ public final class OverlayServiceProtocolTest {
   check(hp.alpha==0f&&(hp.flags&WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE)!=0,"keyboard-first hides and disables handle while keyboard overlaps");
   check(h.exclusionRects.isEmpty(),"keyboard-first releases system gesture exclusion rects");
   addsBefore=s.windows.adds;checkNow(s);
-  check(s.windows.adds==addsBefore,"hidden keyboard-first handle counts as healthy without reattaching");
+  check(s.windows.adds==addsBefore&&OverlayService.statusHint.contains("键盘输入中"),"hidden keyboard-first handle counts as healthy and reports status");
 
   int attempts=TapAccessibilityService.attempts;
   touch(s,MotionEvent.ACTION_DOWN,5000);touch(s,MotionEvent.ACTION_UP,5040);Handler.advance(300);
   check(TapAccessibilityService.attempts==attempts,"keyboard-first ignores touches and never replays");
 
-  applyIme(s,0);
-  check(hp.width==48&&hp.alpha==1f&&(hp.flags&WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE)==0&&!h.exclusionRects.isEmpty(),"closing keyboard restores full visible touchable handle");
-  touch(s,MotionEvent.ACTION_DOWN,6000);touch(s,MotionEvent.ACTION_UP,6040);Handler.advance(100);
+  // Brief close + floating keyboard reopen within 140ms debounce must not flicker handle visible.
+  applyIme(s,false,0);Handler.advance(80);
+  check(hp.alpha==0f&&(hp.flags&WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE)!=0,"debounces restore during brief IME gap");
+  applyIme(s,true,0);Handler.advance(200);
+  check(hp.alpha==0f&&(hp.flags&WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE)!=0,"floating keyboard keeps handle hidden without flicker");
+
+  // Even without an insets callback, WindowMetrics polling recovers once keyboard closes.
+  WindowInsets.imeVisible=false;WindowInsets.imeBottom=0;Handler.advance(1200);
+  check(hp.width==48&&hp.alpha==1f&&(hp.flags&WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE)==0&&!h.exclusionRects.isEmpty(),"closing keyboard restores full visible touchable handle after debounce");
+  touch(s,MotionEvent.ACTION_DOWN,6000);touch(s,MotionEvent.ACTION_UP,6040);Handler.advance(200);
   check(TapAccessibilityService.attempts==attempts+1,"taps replay again once keyboard closes");
   check(TapJournal.results.contains("系统已完成补点手势"),"diagnostics records completed replay");
-  s.onDestroy();WindowInsets.imeBottom=0;Prefs.data.clear();
+  s.onDestroy();WindowInsets.imeVisible=false;WindowInsets.imeBottom=0;Prefs.data.clear();
  }
  public static void main(String[] args)throws Exception{
   WindowInsets.imeBottom=0;Prefs.data.clear();OverlayService s=start();
@@ -450,25 +459,35 @@ public final class OverlayServiceProtocolTest {
   WindowManager.LayoutParams placed=(WindowManager.LayoutParams)field(editing,"handleParams");
   check(placed.x==994&&placed.y==2187,"saved editor position uses the same real screen coordinates");
   editing.onDestroy();
-  // Regressions for detached-handle replay (1.1.8 Choreographer removeViewImmediate -> dispatch -> re-add).
+  // Regressions for 1.2.0 detached-handle replay (post detach -> 2 frames + 48ms floor, DOWN anchor + edge clamp, 40ms stroke, bounded rejection retry).
   Prefs.data.clear();Prefs.data.put("tap_through",true);View.frameDelay=80;
   OverlayService keyboard=start();View kh=(View)field(keyboard,"handle");TapAccessibilityService.probe=kh;
   Handler.advance(80);int attempts=TapAccessibilityService.attempts,clicks=TapAccessibilityService.clicks;
   long started=Handler.now;
-  kh.listener.onTouch(kh,new MotionEvent(MotionEvent.ACTION_DOWN,1000,1075,2320));
-  kh.listener.onTouch(kh,new MotionEvent(MotionEvent.ACTION_UP,1400,1080,2323));
+  kh.listener.onTouch(kh,new MotionEvent(MotionEvent.ACTION_DOWN,1000,1079,2320));
+  kh.listener.onTouch(kh,new MotionEvent(MotionEvent.ACTION_UP,1400,1072,2329));
   Handler.advance(40);
-  check(TapAccessibilityService.attempts==attempts,"never inject before delayed frame detaches handle");
+  check(TapAccessibilityService.attempts==attempts,"never inject before delayed frame boundaries after detach");
   Handler.advance(200);
-  check(TapAccessibilityService.attempts==attempts+1&&TapAccessibilityService.clicks==clicks+1&&TapAccessibilityService.swallowed==0,"400ms press yields one delivered replay with detached handle");
-  check(TapAccessibilityService.lastX==1080&&TapAccessibilityService.lastY==2323,"1.1.8 replays at release coordinates");
-  check(TapAccessibilityService.lastStrokeMs==24,"1.1.8 uses 24ms replay stroke");
+  check(TapAccessibilityService.attempts==attempts+1&&TapAccessibilityService.clicks==clicks+1&&TapAccessibilityService.swallowed==0,"400ms press with thumb roll yields one delivered replay with detached handle");
+  check(TapAccessibilityService.lastX==1077&&TapAccessibilityService.lastY==2320,"1.2.0 anchors at DOWN and clamps extreme edge pixels");
+  check(TapAccessibilityService.lastStrokeMs==TapReplayPolicy.TAP_DURATION_MS,"1.2.0 uses policy tap duration (40ms)");
   check(TapAccessibilityService.submittedAt-started>=160,"wait across both delayed frame boundaries");
   check(kh.attached,"handle reattaches after replay completion");
-  Handler.advance(80);View.frameDelay=16;
-  attempts=TapAccessibilityService.attempts;TapAccessibilityService.rejects=1;
-  touch(keyboard,MotionEvent.ACTION_DOWN,2000);touch(keyboard,MotionEvent.ACTION_UP,2050);Handler.advance(400);
-  check(TapAccessibilityService.attempts==attempts+1&&!(boolean)field(keyboard,"replaying")&&kh.attached,"rejected request finishes cleanly without duplicate replay and restores handle");
+  // On 120Hz (8ms/frame), two frames is only 16ms: enforce MIN_DETACH_SETTLE_MS (48ms) floor.
+  View.frameDelay=8;attempts=TapAccessibilityService.attempts;clicks=TapAccessibilityService.clicks;started=Handler.now;
+  touch(keyboard,MotionEvent.ACTION_DOWN,1600);touch(keyboard,MotionEvent.ACTION_UP,1640);
+  Handler.advance(30);
+  check(TapAccessibilityService.attempts==attempts,"120Hz enforces 48ms detach settle floor before dispatch");
+  Handler.advance(100);
+  check(TapAccessibilityService.attempts==attempts+1&&TapAccessibilityService.clicks==clicks+1&&TapAccessibilityService.submittedAt-started>=TapReplayPolicy.MIN_DETACH_SETTLE_MS,"120Hz dispatches right after 48ms settle floor");
+  View.frameDelay=16;
+  attempts=TapAccessibilityService.attempts;clicks=TapAccessibilityService.clicks;TapAccessibilityService.rejects=2;
+  touch(keyboard,MotionEvent.ACTION_DOWN,2000);touch(keyboard,MotionEvent.ACTION_UP,2050);Handler.advance(300);
+  check(TapAccessibilityService.attempts==attempts+3&&TapAccessibilityService.clicks==clicks+1&&kh.attached,"explicitly rejected requests retry with backoff and succeed");
+  attempts=TapAccessibilityService.attempts;TapAccessibilityService.rejects=10;
+  touch(keyboard,MotionEvent.ACTION_DOWN,2200);touch(keyboard,MotionEvent.ACTION_UP,2250);Handler.advance(400);
+  check(TapAccessibilityService.attempts==attempts+TapReplayPolicy.maxRejectionAttempts()&&!(boolean)field(keyboard,"replaying")&&kh.attached,"permanent rejection is bounded at maxRejectionAttempts and restores handle");
   TapAccessibilityService.rejects=0;TapAccessibilityService.cancelNext=true;attempts=TapAccessibilityService.attempts;clicks=TapAccessibilityService.clicks;
   touch(keyboard,MotionEvent.ACTION_DOWN,2400);touch(keyboard,MotionEvent.ACTION_UP,2450);Handler.advance(400);
   check(TapAccessibilityService.attempts==attempts+1&&TapAccessibilityService.clicks==clicks&&kh.attached,"accepted cancelled gesture is never replayed twice");
@@ -484,7 +503,7 @@ public final class OverlayServiceProtocolTest {
   check(TapAccessibilityService.attempts==attempts,"screen-off invalidates queued frame callbacks");
   keyboard.onDestroy();Handler.advance(1000);TapAccessibilityService.probe=null;
   check(Handler.pending()==0,"keyboard replay leaves no callbacks after destroy");
-  System.out.println("Keyboard replay: detached handle, 24ms stroke, release point, delayed frames, no duplicate replay, timeout and screen-off passed (host fixtures).");
+  System.out.println("Keyboard replay 1.2.0: immediate detach, 120Hz 48ms settle floor, 40ms stroke, DOWN anchor + edge clamp, bounded rejection retries, no duplicate replay, timeout and screen-off passed (host fixtures).");
   TapAccessibilityService.connected=false;Prefs.data.put("accessibility_overlay",true);Settings.allowed=false;
   OverlayService waiting=start();check(waiting.windows.adds==0&&!waiting.stopped&&OverlayService.statusHint.contains("暂停"),"startup waits for accessibility without adding a normal window");
   waiting.onDestroy();TapAccessibilityService.connected=true;Settings.allowed=true;Prefs.data.clear();
@@ -504,7 +523,7 @@ for name, source in sources.items():
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(source)
     paths.append(str(path))
-for name in ["OverlayService.java", "OverlayRecovery.java", "DeleteHold.java", "TapClassifier.java", "EntryPlacement.java", "FanGeometry.java", "AppEntry.java"]:
+for name in ["OverlayService.java", "OverlayRecovery.java", "KeyboardVisibility.java", "DeleteHold.java", "TapClassifier.java", "TapReplayPolicy.java", "EntryPlacement.java", "FanGeometry.java", "AppEntry.java"]:
     paths.append(str(project / "app/src/main/java/dev/corner/bloom" / name))
 compiler = (["java", "-jar", os.environ["BLOOM_ECJ_JAR"], "-17"] if os.environ.get("BLOOM_ECJ_JAR")
             else ["java", "com.sun.tools.javac.Main"])

@@ -126,7 +126,7 @@ public final class MainActivity extends Activity {
         divider(services);
         navigationRow(services,"后台与启动","开机启动与最近任务",this::showBackgroundSettings);
         gap(content,5);
-        TextView version=text("角落绽放  1.1.8",12,MUTED);version.setGravity(Gravity.CENTER);
+        TextView version=text("角落绽放  1.2.0",12,MUTED);version.setGravity(Gravity.CENTER);
         content.addView(version);
         pages=new PageHost(this,BG);applyInsets(pages);pages.setRoot(scroll);setContentView(pages);
     }
@@ -267,7 +267,7 @@ public final class MainActivity extends Activity {
             }
             TapAccessibilityService.updateDeleteMode(checked);refreshTapHint();
         });
-        tap.addView(text("Android 11 及以上检测到键盘覆盖入口时，触摸区收窄到亮条附近。键盘其余位置直接接收轻点和长按，亮条内仍可轻点穿透或上滑。Android 13 及以上可标记亮条内的长按连删位置。",12,MUTED));
+        tap.addView(text("开启「键盘优先」后，打字弹出键盘时自动隐藏入口并让出触摸，收起键盘后自动恢复（含悬浮键盘）。未开启时，Android 11+ 检测到键盘覆盖入口会将触摸区收窄到亮条附近，亮条内仍可轻点穿透或上滑；Android 13+ 可标记亮条内的长按连删位置。",12,MUTED));
         gap(tap,12);
         holdTest=new EditText(this);holdTest.setTextColor(INK);holdTest.setTextSize(14);
         holdTest.setText("在这里测试长按删除，松手后应该停止。");holdTest.setMinLines(2);tap.addView(holdTest,new LinearLayout.LayoutParams(-1,-2));
@@ -400,6 +400,7 @@ public final class MainActivity extends Activity {
         String hint=!prefs.get("tap_through",false)?"开启并授权后，轻点入口会点击下层同一位置，上滑仍展开。入口保持原位置，可显示在键盘上。":
                 !TapAccessibilityService.available()?TapAccessibilityService.connectionHint():
                 "轻点服务已就绪，上滑仍展开。\n"+TapAccessibilityService.lastTapHint();
+        if(prefs.get("keyboard_first",false))hint+="\n键盘优先已开启：打字时自动隐藏入口，收起键盘后自动恢复。";
         if(prefs.get("hold_delete",false))hint+="\n"+(prefs.get("delete_w",0)==0?"长按删除：请先标记删除键":
                 "长按删除：已标记；键盘显示且入口覆盖删除键时生效")+"\n"+TapAccessibilityService.lastDeleteHint();
         updateText(tapHint,hint);

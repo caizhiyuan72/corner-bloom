@@ -15,8 +15,6 @@ import java.util.concurrent.*;
 public final class OverlayService extends Service {
     static final String STOP="dev.corner.bloom.STOP";
     static final String RESTORE="dev.corner.bloom.RESTORE",CHECK="dev.corner.bloom.CHECK";
-    private static final long REPLAY_STROKE_MS=24;
-    private static final long REPLAY_TIMEOUT_MS=250;
     static volatile boolean running;
     static volatile String statusHint="角落手势未开启";
     private static boolean positionEditing;
@@ -40,13 +38,15 @@ public final class OverlayService extends Service {
     private Notification.Builder notification;
     private String notifiedHint;
     private final OverlayRecovery recovery=new OverlayRecovery();
+    private final KeyboardVisibility keyboard=new KeyboardVisibility();
     private final Runnable healthCheck=()->checkWindows();
+    private final Runnable keyboardRestoreCheck=()->syncKeyboardState();
     private int replayGeneration;
     private long replayStartedAt;
     private Choreographer.FrameCallback replayFrame;
+    private Runnable replayTask;
     private Runnable replayTimeout;
     private TapJournal.Sample sample;
-    private int imeHeight;
     private int screenW,screenH;
     private RectF trigger;
     private List<AppEntry> all=new ArrayList<>();
@@ -70,13 +70,17 @@ public final class OverlayService extends Service {
         touching=false;view.reset();
         List<AppEntry> favorites=applyFavorites();
         if("apps".equals(key)&&favorites.size()<prefs.selected().size())loadApps();
-        measure();layoutWindows();showExpanded(false);
+        measure();
+        keyboard.update(keyboardFirst(),keyboard.isImeVisible(),keyboard.imeHeight(),false,SystemClock.uptimeMillis());
+        scheduleKeyboardRestore();
+        layoutWindows();showExpanded(false);
         recovery.request(false);scheduleHealth(0);
     };
     private final BroadcastReceiver screen=new BroadcastReceiver(){
         @Override public void onReceive(Context c,Intent i){
             screenOff=Intent.ACTION_SCREEN_OFF.equals(i.getAction());
             if(view==null)return;
+            if(screenOff){keyboard.reset();main.removeCallbacks(keyboardRestoreCheck);}
             resetInteraction();
             recovery.request(false);checkWindows();
             // Some keyguards update after USER_PRESENT, or never send it at all.
@@ -133,9 +137,9 @@ public final class OverlayService extends Service {
         if(view==null){
             view=new BloomView(this,prefs,true,new BloomView.Host(){
                 public void expand(){showExpanded(true);}
-                public void collapse(){showExpanded(false);syncKeyboardHandle();}
+                public void collapse(){showExpanded(false);syncKeyboardState();}
                 public void launch(AppEntry app){
-                    view.reset();showExpanded(false);
+                    view.reset();showExpanded(false);syncKeyboardState();
                     Intent launch=new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
                             .setComponent(app.component).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK|Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED);
                     try{startActivity(launch);}catch(RuntimeException e){Toast.makeText(OverlayService.this,"暂时无法打开，请重新选择这个应用",Toast.LENGTH_SHORT).show();}
@@ -145,7 +149,7 @@ public final class OverlayService extends Service {
             // launcher is visible, consume independent background taps in this canvas.
             view.setOnTouchListener((v,event)->true);
             if(Build.VERSION.SDK_INT>=30)view.setOnApplyWindowInsetsListener((v,insets)->{
-                imeHeight=keyboardHeight(insets);syncKeyboardHandle();return insets;
+                readKeyboardInsets(insets);return insets;
             });
             measure();
             params=new WindowManager.LayoutParams(1,1,WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
@@ -164,7 +168,7 @@ public final class OverlayService extends Service {
             handle.setOnTouchListener((v,event)->{
                 boolean consumed=forwardHandleTouch(event);
                 int actionMasked=event.getActionMasked();
-                if(actionMasked==MotionEvent.ACTION_UP||actionMasked==MotionEvent.ACTION_CANCEL)syncKeyboardHandle();
+                if(actionMasked==MotionEvent.ACTION_UP||actionMasked==MotionEvent.ACTION_CANCEL)syncKeyboardState();
                 return consumed;
             });
             handleParams=new WindowManager.LayoutParams((int)trigger.width(),(int)trigger.height(),
@@ -229,6 +233,7 @@ public final class OverlayService extends Service {
             if(!screenOff&&((PowerManager)getSystemService(POWER_SERVICE)).isInteractive())scheduleHealth(5000);
             return;
         }
+        if(recoveryHost.unlocked())pollKeyboardInsets();
         OverlayRecovery.State state=recovery.check(SystemClock.uptimeMillis(),recoveryHost);
         if(state==OverlayRecovery.State.PERMISSION){
             statusHint="悬浮窗权限已关闭，请重新授权";running=false;
@@ -238,13 +243,16 @@ public final class OverlayService extends Service {
                 state==OverlayRecovery.State.RETRY?"入口异常，正在重试恢复":
                 state==OverlayRecovery.State.FAILED?"入口恢复失败，请点恢复入口重试（"+windowError+"）":
                 state==OverlayRecovery.State.BUSY?"正在处理手势，结束后检查入口状态":
+                keyboardOwnsHandle()?"服务运行 · 键盘输入中，收起键盘后恢复入口":
                 "服务运行 · "+(accessibilityOverlay()?"无障碍入口":"入口")+"已挂载"+(prefs.get("guide",true)?"":" · 亮条已隐藏");
         publishHint(hint);
         // No wake lock/alarm: checks pause while the display sleeps. Healthy windows
         // are never re-added periodically just to compete with another overlay.
-        if(!screenOff&&((PowerManager)getSystemService(POWER_SERVICE)).isInteractive())
-            scheduleHealth(state==OverlayRecovery.State.RETRY?1000:
-                    state==OverlayRecovery.State.HIDDEN||state==OverlayRecovery.State.BUSY?2000:5000);
+        if(!screenOff&&((PowerManager)getSystemService(POWER_SERVICE)).isInteractive()){
+            long delay=state==OverlayRecovery.State.RETRY||keyboardOwnsHandle()?1000:
+                    state==OverlayRecovery.State.HIDDEN||state==OverlayRecovery.State.BUSY?2000:5000;
+            scheduleHealth(delay);
+        }
     }
     private void publishHint(String hint){
         statusHint=hint;
@@ -275,9 +283,8 @@ public final class OverlayService extends Service {
                 windowWm.addView(view,params);added=true;
                 windowWm.addView(handle,handleParams);handleAdded=true;
                 if(Build.VERSION.SDK_INT>=30){
-                    imeHeight=0;
-                    try{imeHeight=keyboardHeight(windowWm.getCurrentWindowMetrics().getWindowInsets());}
-                    catch(RuntimeException e){android.util.Log.w("CornerBloom","Initial keyboard bounds unavailable",e);}
+                    keyboard.reset();
+                    pollKeyboardInsets();
                     view.requestApplyInsets();
                 }
             }
@@ -386,9 +393,15 @@ public final class OverlayService extends Service {
         boolean consumed=view.onTouchEvent(event);
         if(view.gestureActive())deleteHold.cancel();
         if(tap&&tapThroughReady()){
-            if(keyboardOwnsHandle()||(pendingDelete!=null&&!editorStillValid(pendingDelete)))
+            if(keyboardOwnsHandle()||(pendingDelete!=null&&!editorStillValid(pendingDelete))){
                 finishSample("轻点已取消：键盘或输入框已变化");
-            else replayTap(x,y);
+            }else{
+                // Anchor on DOWN (clamped away from dead 0..edge pixels) so release thumb roll
+                // cannot move the target off edge buttons or into system edge guards.
+                float targetX=TapReplayPolicy.clampCoordinate(tapClassifier.downX(),screenW);
+                float targetY=TapReplayPolicy.clampCoordinate(tapClassifier.downY(),screenH);
+                replayTap(targetX,targetY);
+            }
         }else if(action==MotionEvent.ACTION_UP){
             if(gestureActive)finishSample("上滑展开");
             else if(!tap)finishSample(tapClassifier.reason());
@@ -432,38 +445,65 @@ public final class OverlayService extends Service {
         if(!handleAdded||!handle.isAttachedToWindow()||replaying){finishSample("入口不可用");return;}
         replaying=true;replayStartedAt=SystemClock.uptimeMillis();
         final int request=++replayGeneration;
-        replayFrame=frameTimeNanos->{
-            if(request!=replayGeneration)return;
+        replayTimeout=()->finishReplay(request,"等待入口让出触摸超时");
+        main.postDelayed(replayTimeout,TapReplayPolicy.DETACH_TIMEOUT_MS);
+        // Detach immediately after onTouch returns rather than burning a full VSync frame first.
+        replayTask=()->{
+            replayTask=null;
+            if(request!=replayGeneration||!replaying)return;
             try{
                 windowWm.removeViewImmediate(handle);handleAdded=false;
-                replayFrame=nextFrameNanos->{replayFrame=null;dispatchReplay(request,x,y);};
-                Choreographer.getInstance().postFrameCallback(replayFrame);
+                long detachedAt=SystemClock.uptimeMillis();
+                awaitReplayFrames(request,x,y,detachedAt,TapReplayPolicy.SETTLE_FRAMES);
             }catch(RuntimeException e){
                 finishReplay(request,"入口窗口未能让出触摸");recordWindowFailure(e);
             }
         };
-        Choreographer.getInstance().postFrameCallback(replayFrame);
-        replayTimeout=()->finishReplay(request,"等待入口让出触摸超时");
-        main.postDelayed(replayTimeout,REPLAY_TIMEOUT_MS);
+        main.post(replayTask);
     }
-    private void dispatchReplay(int request,float x,float y){
+    private void awaitReplayFrames(int request,float x,float y,long detachedAt,int remainingFrames){
+        if(request!=replayGeneration||!replaying)return;
+        if(remainingFrames>0){
+            replayFrame=frameTimeNanos->{
+                replayFrame=null;
+                awaitReplayFrames(request,x,y,detachedAt,remainingFrames-1);
+            };
+            Choreographer.getInstance().postFrameCallback(replayFrame);
+            return;
+        }
+        long wait=TapReplayPolicy.settleRemainingMs(SystemClock.uptimeMillis()-detachedAt);
+        if(wait>0){
+            replayTask=()->{replayTask=null;dispatchReplay(request,x,y,0);};
+            main.postDelayed(replayTask,wait);
+        }else dispatchReplay(request,x,y,0);
+    }
+    private void dispatchReplay(int request,float x,float y,int attempt){
         if(request!=replayGeneration||!replaying)return;
         long elapsed=SystemClock.uptimeMillis()-replayStartedAt;
-        if(elapsed>=REPLAY_TIMEOUT_MS){finishReplay(request,"等待入口让出触摸超时");return;}
+        if(elapsed>=TapReplayPolicy.DETACH_TIMEOUT_MS){finishReplay(request,"等待入口让出触摸超时");return;}
         if(handle.isAttachedToWindow()){finishReplay(request,"入口窗口未能让出触摸");return;}
         if(!running||!prefs.get("overlay_enabled",false)||!recoveryHost.unlocked()||positionEditing||!recoveryHost.permitted()){
             finishReplay(request,"入口或服务状态发生变化");return;
         }
         if(keyboardOwnsHandle()){finishReplay(request,"键盘优先：已取消补点");return;}
         if(!tapThroughReady()){finishReplay(request,"派发前服务不可用");return;}
-        main.removeCallbacks(replayTimeout);
-        replayTimeout=()->finishReplay(request,"等待系统补点回调超时");
-        main.postDelayed(replayTimeout,REPLAY_TIMEOUT_MS+REPLAY_STROKE_MS);
-        if(sample!=null)sample.replayDispatching(elapsed,REPLAY_STROKE_MS);
         try{
-            if(!TapAccessibilityService.tap(x,y,REPLAY_STROKE_MS,result->finishReplay(request,result)))
-                finishReplay(request,"系统拒绝补点");
-        }catch(RuntimeException e){finishReplay(request,"派发补点异常");}
+            boolean accepted=TapAccessibilityService.tap(x,y,TapReplayPolicy.TAP_DURATION_MS,result->finishReplay(request,result));
+            if(accepted){
+                if(sample!=null)sample.replayDispatching(elapsed,TapReplayPolicy.TAP_DURATION_MS);
+                main.removeCallbacks(replayTimeout);
+                replayTimeout=()->finishReplay(request,"等待系统补点回调超时");
+                main.postDelayed(replayTimeout,TapReplayPolicy.TAP_DURATION_MS+TapReplayPolicy.CALLBACK_TIMEOUT_MS);
+                return;
+            }
+        }catch(RuntimeException e){finishReplay(request,"派发补点异常");return;}
+        // Retry ONLY when Android explicitly returned false (never accepted).
+        // Accepted, cancelled or timed-out gestures are never replayed twice.
+        long retryDelay=TapReplayPolicy.retryDelayMs(attempt);
+        if(retryDelay>=0&&elapsed+retryDelay<TapReplayPolicy.DETACH_TIMEOUT_MS){
+            replayTask=()->{replayTask=null;dispatchReplay(request,x,y,attempt+1);};
+            main.postDelayed(replayTask,retryDelay);
+        }else finishReplay(request,"系统拒绝补点");
     }
     private void finishReplay(int request,String result){
         if(request!=replayGeneration||!replaying)return;
@@ -473,7 +513,9 @@ public final class OverlayService extends Service {
                 ||(accessibilityOverlay()&&windowWm!=TapAccessibilityService.overlayWindowManager())){
             checkWindows();return;
         }
-        if(handle.isAttachedToWindow()){handleAdded=true;syncKeyboardHandle();return;}
+        if(handle.isAttachedToWindow()){handleAdded=true;syncKeyboardState();return;}
+        keyboard.update(keyboardFirst(),keyboard.isImeVisible(),keyboard.imeHeight(),false,SystemClock.uptimeMillis());
+        scheduleKeyboardRestore();
         configureHandle();
         try{
             windowWm.addView(handle,handleParams);handleAdded=true;
@@ -482,6 +524,7 @@ public final class OverlayService extends Service {
     }
     private void clearReplayCallbacks(){
         if(replayFrame!=null){Choreographer.getInstance().removeFrameCallback(replayFrame);replayFrame=null;}
+        if(replayTask!=null){main.removeCallbacks(replayTask);replayTask=null;}
         if(replayTimeout!=null){main.removeCallbacks(replayTimeout);replayTimeout=null;}
     }
     private void cancelTapReplay(){
@@ -498,17 +541,42 @@ public final class OverlayService extends Service {
         trigger=new RectF(dp(p.left),dp(p.top),dp(p.right),dp(p.bottom));
         view.overlayBounds(screenW,screenH,trigger);
     }
-    private int keyboardHeight(WindowInsets insets){
+    private void readKeyboardInsets(WindowInsets insets){
+        if(Build.VERSION.SDK_INT<30||insets==null)return;
         int ime=WindowInsets.Type.ime();
-        return insets.isVisible(ime)?insets.getInsets(ime).bottom:0;
+        boolean visible=insets.isVisible(ime);
+        int height=visible?insets.getInsets(ime).bottom:0;
+        applyKeyboardState(visible,height);
+    }
+    private void pollKeyboardInsets(){
+        if(Build.VERSION.SDK_INT<30||windowWm==null)return;
+        try{
+            WindowInsets insets=windowWm.getCurrentWindowMetrics().getWindowInsets();
+            if(insets!=null)readKeyboardInsets(insets);
+        }catch(RuntimeException e){android.util.Log.w("CornerBloom","Keyboard bounds unavailable",e);}
+    }
+    private void applyKeyboardState(boolean visible,int height){
+        boolean busy=touching||replaying||(view!=null&&view.interactionActive());
+        keyboard.update(keyboardFirst(),visible,height,busy,SystemClock.uptimeMillis());
+        scheduleKeyboardRestore();
+        syncKeyboardHandle();
+    }
+    private void scheduleKeyboardRestore(){
+        main.removeCallbacks(keyboardRestoreCheck);
+        long delay=keyboard.nextRestoreDelayMs(SystemClock.uptimeMillis());
+        if(delay>=0&&!destroying)main.postDelayed(keyboardRestoreCheck,delay);
+    }
+    private void syncKeyboardState(){
+        if(destroying||view==null||!running)return;
+        applyKeyboardState(keyboard.isImeVisible(),keyboard.imeHeight());
     }
     private int handleWidth(){
         int width=(int)trigger.width();
         return keyboardOverlapsHandle()?Math.min(width,Math.round(dp(16))):width;
     }
-    private boolean keyboardOverlapsHandle(){return imeHeight>0&&trigger.bottom>screenH-imeHeight;}
+    private boolean keyboardOverlapsHandle(){return keyboard.overlaps(trigger.bottom,screenH);}
     private boolean keyboardFirst(){return prefs.get("keyboard_first",false);}
-    private boolean keyboardOwnsHandle(){return keyboardFirst()&&keyboardOverlapsHandle();}
+    private boolean keyboardOwnsHandle(){return keyboard.isHidden();}
     private boolean keyboardHandleMatches(){
         boolean owned=keyboardOwnsHandle();
         return handleParams.width==handleWidth()

@@ -8,8 +8,8 @@
 - `LauncherGeometry` / `FanGeometry`：实际展开与预览共用的布局，图标大小与展开间距分别计算。
 - `PositionEditorView` / `ArrangementDraft` / `EditorMotion`：位置和排序草稿、拖动与换位动画。
 - `AppEntry` / `RoundedIcons`：后台加载应用、生成并复用圆角位图，保留原有色彩和透明度。
-- `OverlayService` / `OverlayRecovery`：入口窗口、键盘覆盖自适应/键盘优先隐藏、生命周期、有限恢复与运行状态。
-- `TapAccessibilityService` / `TapClassifier` / `TapJournal` / `EditorDeleteBridge` / `DeleteHold`：可选无障碍窗口、移窗补点、轻点分类、本机点击诊断日志与长按删除。
+- `OverlayService` / `OverlayRecovery` / `KeyboardVisibility`：入口窗口、键盘优先防闪烁自动隐藏与收窄、生命周期、有限恢复与运行状态。
+- `TapAccessibilityService` / `TapReplayPolicy` / `TapClassifier` / `TapJournal` / `EditorDeleteBridge` / `DeleteHold`：可选无障碍窗口、蒙特卡洛调优移窗补点、方向性轻点分类、本机点击诊断日志与长按删除。
 - `Prefs` / `BootReceiver`：本地设置、可选开机启动。
 
 ## 主机端检查
@@ -23,7 +23,8 @@ python3 tests/overlay_service_protocol.py
 python3 tests/position_editor_protocol.py
 python3 tests/page_host_protocol.py
 python3 tests/rounded_icons_protocol.py
-BLOOM_ECJ_JAR=/path/to/ecj.jar python3 tests/tap_service_protocol.py
+python3 tests/tap_service_protocol.py
+python3 tools/tap_monte_carlo.py
 ```
 
 需要 Python 3 和 Java。最后一项另需 ECJ；其他脚本支持 JDK 编译，部分也支持通过 `BLOOM_ECJ_JAR` 指定 ECJ。
